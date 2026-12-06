@@ -140,7 +140,16 @@ class WriterLockFlockTest(unittest.TestCase):
                 time.sleep(0.02)
             with open(got, encoding="utf-8") as fh:
                 self.assertTrue(fh.read().strip(), "no writer won the slot")
-            time.sleep(0.3)
+            deadline = time.monotonic() + 10
+            exited = []
+            while time.monotonic() < deadline:
+                exited = [p for p in procs if p.poll() is not None]
+                if len(exited) >= 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(exited), 2, "exactly two losers should have exited")
+            self.assertEqual(sorted(p.returncode for p in exited), [7, 7],
+                             "both losers must exit with the slot-busy code")
             alive = [p for p in procs if p.poll() is None]
             self.assertEqual(len(alive), 1, "only the winner should still run")
         finally:
