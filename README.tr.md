@@ -26,4 +26,6 @@ Kurulum sihirbazı açılmadıysa terminalde `ork-setup` çalıştırın. Orkest
 
 Projenizin dizininde seçtiğiniz aracı açın. Claude Code ve Gemini CLI'da önce `/orkestra init`, sonra `/orkestra <görev>` yazın. Codex CLI'da `$orkestra init` ve ardından `$orkestra <görev>` yazın.
 
+Platform sınırları, gerekli araçlar ve yükseltme notları için [Bilinen sınırlamalar](docs/troubleshooting.md#known-limitations) bölümüne bakın.
+
 [İngilizce README](README.md) · [Hızlı başlangıç](docs/quickstart.md) · [Sorun giderme](docs/troubleshooting.md)

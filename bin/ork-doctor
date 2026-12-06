@@ -98,7 +98,10 @@ def core_section():
     if r is not None and r.returncode == 0:
         text = (r.stdout or r.stderr).strip()
         python_version = text.split()[1] if len(text.split()) > 1 else text
+    # _ork_common.sh follows writer-slot ancestry with `ps -o ppid= -p <pid>`; minimal Linux
+    # images (the `ubuntu` Docker image, for example) do not ship ps (procps).
     return {"git": git_version, "python3": python_version,
+            "ps": bool(which("ps")),
             "timeout": bool(which("timeout") or which("gtimeout"))}
 
 
@@ -330,6 +333,9 @@ def render_text(summary):
     lines.append(ok_line("git " + core["git"]) if core["git"] else no_line("git missing"))
     lines.append(ok_line("python3 " + core["python3"]) if core["python3"]
                  else no_line("python3 missing (ork-or, ork-usage need it)"))
+    lines.append(ok_line("ps available") if core["ps"]
+                 else no_line("ps missing; install procps "
+                              "(Debian/Ubuntu: sudo apt-get install -y procps)"))
     lines.append(ok_line("timeout available") if core["timeout"]
                  else no_line("no timeout/gtimeout (optional: brew install coreutils)"))
 
