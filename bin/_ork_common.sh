@@ -454,27 +454,78 @@ ork_writer_slot_inherited() {
 }
 
 # ork_writer_lock <writers-dir> : claim $ORK_CONF/writers/.lock (mkdir is atomic, so exactly one acquire at a
-# time counts the slots and writes its marker). A lock older than 60 s was left by a killed acquire: it is
-# renamed away (only one breaker wins the rename) and removed. Gives up (return 1) after 60 s of waiting.
+# time counts the slots and writes its marker). The owner's pid is stored inside the lock dir, so a lock is
+# broken only when its owner is dead or the lock is truly old (>= 60 s, a fallback for a reused pid) -- never
+# because a live owner is slow. A lock that vanished between a failed mkdir and the check is just a release:
+# retry, unless the parent dir is missing/unwritable. Gives up (return 1) after 60 s of waiting.
 # Always pair with ork_writer_unlock on every path.
 ork_writer_lock() {
-  local lock="$1/.lock" deadline=$(( $(date +%s) + 60 )) mtime stale
+  local lock="$1/.lock" deadline=$(( $(date +%s) + 60 )) mtime stale owner now age still
   while :; do
     if mkdir "$lock" 2>/dev/null; then
+      if ! printf '%s\n' "$$" > "$lock/pid" 2>/dev/null; then
+        rm -rf "$lock" 2>/dev/null || true
+        echo "ork: cannot write the writer lock owner in $1 (check ORK_CONF permissions)" >&2
+        return 1
+      fi
       return 0
     fi
     if [ ! -d "$lock" ]; then
-      echo "ork: cannot create the writer lock $lock (check ORK_CONF permissions)" >&2
-      return 1
-    fi
-    mtime="$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)"
-    if [ "$mtime" -gt 0 ] 2>/dev/null && [ $(( $(date +%s) - mtime )) -ge 60 ]; then
-      stale="$1/.lock.stale.$$"
-      # rename is atomic: two breakers cannot both "own" the stale lock; the loser just retries the mkdir
-      if mv "$lock" "$stale" 2>/dev/null; then rm -rf "$stale" 2>/dev/null || true; fi
+      # Released between our failed mkdir and this check: retry, unless a non-dir occupies the path or the
+      # parent dir is missing/unwritable (then mkdir can never succeed, so fail instead of spinning).
+      if [ -e "$lock" ] || [ -L "$lock" ] || [ ! -d "$1" ] || [ ! -w "$1" ]; then
+        echo "ork: cannot create the writer lock $lock (check ORK_CONF permissions)" >&2
+        return 1
+      fi
       continue
     fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
+    # The lock exists: read its owner (an empty/corrupt pid falls back to the age check only) and break it
+    # only when the owner is dead or the lock is truly old.
+    owner="$(cat "$lock/pid" 2>/dev/null || echo '')"
+    case "$owner" in ''|*[!0-9]*|0|1) owner="";; esac
+    now="$(date +%s)"
+    mtime="$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)"
+    age=0
+    if [ "$mtime" -gt 0 ] 2>/dev/null; then
+      age=$(( now - mtime ))
+    fi
+    stale=0
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      stale=1
+    fi
+    if [ "$stale" -eq 0 ] && [ "$age" -ge 60 ] 2>/dev/null; then
+      stale=1
+    fi
+    if [ "$stale" -eq 1 ]; then
+      # rename is atomic: two breakers cannot both "own" the stale lock; the loser just retries the mkdir.
+      stale="$1/.lock.stale.$$"
+      rm -rf "$stale" 2>/dev/null || true
+      if mv "$lock" "$stale" 2>/dev/null; then
+        # Re-check the dir we actually moved: if a fresh live lock was created between the check above and
+        # this rename, put it back rather than deleting an owner that is still using it.
+        owner="$(cat "$stale/pid" 2>/dev/null || echo '')"
+        case "$owner" in ''|*[!0-9]*|0|1) owner="";; esac
+        mtime="$(stat -c %Y "$stale" 2>/dev/null || stat -f %m "$stale" 2>/dev/null || echo 0)"
+        age=0
+        if [ "$mtime" -gt 0 ] 2>/dev/null; then
+          age=$(( now - mtime ))
+        fi
+        still=0
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+          still=1
+        fi
+        if [ "$still" -eq 0 ] && [ "$age" -ge 60 ] 2>/dev/null; then
+          still=1
+        fi
+        if [ "$still" -eq 1 ]; then
+          rm -rf "$stale" 2>/dev/null || true
+        else
+          mv "$stale" "$lock" 2>/dev/null || rm -rf "$stale" 2>/dev/null || true
+        fi
+      fi
+      continue
+    fi
+    if [ "$now" -ge "$deadline" ]; then
       echo "ork: writer lock $lock is still held after 60s; rerun the dispatch" >&2
       return 1
     fi
@@ -482,9 +533,14 @@ ork_writer_lock() {
   done
 }
 
-# ork_writer_unlock <writers-dir> : drop the writer lock (rmdir only removes the empty lock dir we created).
+# ork_writer_unlock <writers-dir> : drop the writer lock, but only when this process owns it (the lock dir
+# stores the owner's pid; a release never removes a lock another acquire just claimed).
 ork_writer_unlock() {
-  rmdir "$1/.lock" 2>/dev/null || true
+  local lock="$1/.lock"
+  [ "$(cat "$lock/pid" 2>/dev/null || echo '')" = "$$" ] || return 1
+  rm -f "$lock/pid" 2>/dev/null || true
+  rmdir "$lock" 2>/dev/null || true
+  return 0
 }
 
 # ork_writer_slots_live <writers-dir> <limit> : set ORK_LIVE_WRITERS (live markers, capped at <limit>) and
