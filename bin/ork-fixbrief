@@ -10,13 +10,45 @@ Saves the conductor from hand-writing fix briefs; all findings of a review go in
   --note    one extra line of task-specific context from the conductor
 
 Writes <run-dir>/<fix-id>.brief.md (acceptance check = the project's verify command) and prints
-  ORK_FIXBRIEF {"brief": "...", "items": N, "skipped_no_evidence": N, "verify_failures": N, "risky": [...], "owner": "..."}
-Dispatch it like any brief, to the suggested owner: DeepSeek (`ork-ds run` directly in the integration
-worktree, no new worktree), or ork-builder when a risky file is involved.
+  ORK_FIXBRIEF {"brief": "...", "items": N, "skipped_no_evidence": N, "verify_failures": N, "risky": [...],
+                "owner": "<instrument name>", "dispatch": "ork-run <name> run <integration-worktree> <brief> <out.md>"}
+The owner is picked from the instrument registry the same way bin/ork-route does: the "risky" strength for
+risky files, otherwise "fix-loop" with ork-route's backend-simple fallback chain. Dispatch the brief with
+ork-run to that owner, in the integration worktree (no new worktree).
 """
 import glob, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _ork_policy as P
+import _ork_registry as R
+
+
+def route_logic():
+    """bin/ork-route as a module: the same strength fallbacks and candidate order (no copy to drift)."""
+    import importlib.machinery, importlib.util
+    src = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ork-route")
+    loader = importlib.machinery.SourceFileLoader("_ork_fixbrief_route", src)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def owner_for(reg, strength):
+    """Instrument NAME for a fix: the "risky" chain, or "fix-loop" then ork-route's backend-simple chain.
+
+    Last resort is any code-role instrument, then any instrument; None when the registry is empty.
+    """
+    route = route_logic()
+    chain = (route.STRENGTH_FALLBACKS["risky"] if strength == "risky"
+             else ("fix-loop",) + route.STRENGTH_FALLBACKS["backend-simple"])
+    for s in chain:
+        cands = R.instruments(reg, strength=s)
+        if cands:
+            return cands[0]["name"]
+    for pool in (R.instruments(reg, role="code"), R.instruments(reg)):
+        if pool:
+            return pool[0]["name"]
+    return None
 
 
 def blocking_items(path):
@@ -63,7 +95,8 @@ def main():
         return 0
     files = sorted({m.group(1) for it in items for m in [re.match(r"`?([\w./-]+\.\w+)(:\d+)?", it)] if m})
     verify = P.cfg(rd, "verify") or "<verify command>"
-    body = [f"# Task {fid}: fix review/verify findings", "<!-- ork:fix -->  (ork-ds: DeepSeek API first, low latency)", "",
+    body = [f"# Task {fid}: fix review/verify findings",
+            "<!-- ork:fix -->  (fix loop: dispatch with ork-run to the owner printed by ork-fixbrief)", "",
             "## Goal", "Fix every item below with the smallest correct change. Add or adjust a test for each item",
             "where one is practical. Do not refactor or change anything else.", ""]
     if items:
@@ -89,9 +122,19 @@ def main():
         subprocess.run([sys.executable, tab, "add", "defect", text.strip()[:200], "--source", os.path.basename(rv or ""),
                         "--run", os.path.basename(rd), "--repo", rd], capture_output=True)
     risky = P.risky_files(files, P.risky_patterns(rd))
+    # the fix owner comes from the registry, like ork-route: risky files -> "risky", else "fix-loop"
+    try:
+        owner = owner_for(R.load(), "risky" if risky else "fix-loop") or "unknown"
+    except R.RegistryError as exc:
+        owner = "unknown"
+        print(f"ork-fixbrief: {exc}", file=sys.stderr)
+    if owner == "unknown":
+        print("ork-fixbrief: no registry instrument to name as owner; dispatch with ork-run manually",
+              file=sys.stderr)
+    dispatch = (f"ork-run {owner} run <integration-worktree> <brief> <out.md>" if owner != "unknown" else "")
     print("ORK_FIXBRIEF " + json.dumps({"brief": path, "items": len(items), "skipped_no_evidence": skipped,
                                          "verify_failures": len(vfail), "risky": risky,
-                                         "owner": "ork-builder (risky files)" if risky else "DeepSeek"}))
+                                         "owner": owner, "dispatch": dispatch}))
     return 0
 
 
