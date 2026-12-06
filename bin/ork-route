@@ -16,7 +16,8 @@ Rules (ROUTING.md "Decision rules", first match wins):
     Codex gpt-6.2-sol/medium, flagged "astra/high only with ORK_CODEX_JUSTIFY" (never picked here)
   5 simple words (fix, rename, typo, tweak, bump, small, one-line) or tests-first t0: DeepSeek deepseek-flash
   6 otherwise medium: alternate DeepSeek / agy across the batch
-Config overrides honored: `deepseek: off` (DeepSeek rows go to agy), `ui:` and `backend:` when set.
+Config overrides honored: `third_party: off` (legacy `deepseek: off`; DeepSeek rows go to agy), `ui:` and
+`backend:` when set.
 Unavailable (24h): a tool+model the scripts recorded as unusable (not supported for the plan, not logged in, CLI too
 old: $ORK_CONF/unavailable.jsonl, written on tool-fail) is replaced by the next one (DeepSeek <-> agy, Codex -> DeepSeek).
   ork-route --unavailable          list live entries      ork-route --clear-unavailable   forget them all
@@ -370,7 +371,7 @@ def main():
             tasks.append((parts[0], parts[1] if len(parts) > 1 else "", (parts[2] if len(parts) > 2 else "").split()))
     ctx = {"reg": reg, "tools_by_label": label_tools(reg), "pats": P.risky_patterns(repo), "alt": 0,
            "ui": (P.cfg(repo, "ui").split() or [""])[0], "backend": (P.cfg(repo, "backend").split() or [""])[0],
-           "ds_off": P.cfg(repo, "deepseek").startswith("off"), "ua": unavailable(),
+           "ds_off": P.third_party(repo) == "off", "ua": unavailable(),
            "idle_min": float(os.environ.get("ORK_IDLE_MIN", "0.35")), "idle_left": 3}
     ctx["idle"], ctx["idle_txt"] = codex_idle()
     out = []

@@ -33,11 +33,12 @@ merge_driver: auto
 #                                 applies to code rows only, not UI or text)
 # review: <ignored>           (ork-route and ork-gate do NOT read `review:`; review picks come from
 #                              ork-gate using the registry `review` role + size thresholds + family rule)
-# deepseek: on | off          (compatibility key kept for old configs: `off` is the generic switch that
-#                              excludes every third-party instrument from automatic work -- code, commit
-#                              messages, digests, report drafts -- e.g. client code, NDA. A conductor may
-#                              still dispatch a text task manually; set cheap_text: off to refuse those too.)
-# cheap_text: on | off        (off = no third-party cheap-text instrument for this repo, manual included)
+# third_party: on | off      (off = the generic switch that excludes every third-party instrument from
+#                              automatic work -- code, commit messages, digests, report drafts -- e.g. client
+#                              code, NDA. A conductor may still dispatch a text task manually; set
+#                              cheap_text: off to refuse those too.)
+# deepseek: on | off         (legacy alias for third_party: kept for old configs; third_party wins if both set)
+# cheap_text: on | off       (off = no third-party cheap-text instrument for this repo, manual included)
 
 ## Conventions
 - <style, folder layout, naming, anything agents must follow>

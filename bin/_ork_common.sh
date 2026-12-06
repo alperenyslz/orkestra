@@ -17,6 +17,15 @@ ork_cfg() {
   printf '%s' "$v"
 }
 
+# ork_cfg_third_party <path-inside-repo-or-worktree> : the effective provider-neutral third-party switch.
+# `third_party: on|off` wins; `deepseek: on|off` is the legacy alias ("" when neither is set).
+ork_cfg_third_party() {
+  local v
+  v="$(ork_cfg "$1" third_party)"
+  [ -n "$v" ] || v="$(ork_cfg "$1" deepseek)"
+  printf '%s' "$v"
+}
+
 # ork_secret <ENV_VAR> <service> : print a secret. Env var wins, else bin/_ork_secrets.py (macOS Keychain, then
 # secret-tool, then the 0600 $ORK_CONF/secrets file; account "orkestra"). Prints nothing if missing. A refused
 # (unsafe-mode) secrets file warns on stderr. The value only ever travels on stdout of this function.
@@ -241,7 +250,7 @@ ork_task_result() {
 # ork_digest <out.md> <accept.log> : a <=12-line digest of a task that did not pass, written by a cheap text model
 # (ork-or --task digest: Deploy GLM, then OpenRouter free), so the conductor never reads raw agent logs.
 # Input = tail of <out%.md>.log (long JSON lines cut to 400 chars) + the agent's final message + acceptance output.
-# ork-or refuses secret-looking input and honors cheap_text/deepseek: off; then the digest is the plain tail.
+# ork-or refuses secret-looking input and honors cheap_text/third_party: off (legacy deepseek: off); then the digest is the plain tail.
 # Prints the digest path. ORK_DIGEST=0 turns it off.
 ork_digest() {
   local out="$1" alog="$2" log="${1%.md}.log" dg="${1%.md}.digest.md" tmp
@@ -374,8 +383,8 @@ ork_dispatch_gate() {
 
 # ork_third_party_gate <instrument> <third_party true|false> <wt> <run-dir> : policy third_party_code (strictest of the
 # policy file, the repo config and the env). off = REROUTE policy (exit 7); ask = needs a recorded `override third_party`
-# approval (exit 9) unless the repo's .orkestra/config.md says `deepseek: on`; on = allowed. First-party instruments
-# (third_party not true) pass. Shared by ork-run (every kind) and ork-ds.
+# approval (exit 9) unless the repo's .orkestra/config.md says `third_party: on` (legacy `deepseek: on`); on = allowed.
+# First-party instruments (third_party not true) pass. Shared by ork-run (every kind) and ork-ds.
 ork_third_party_gate() {
   local inst="$1" tp="$2" wt="$3" rd="$4" pol
   [ "$tp" = true ] || return 0
@@ -386,7 +395,7 @@ ork_third_party_gate() {
       echo "REROUTE policy: third_party_code = off: '$inst' is a third-party instrument and policy forbids sending code to it (exit 7); route to a first-party instrument" >&2
       exit 7;;
     ask)
-      [ "$(ork_cfg "$wt" deepseek)" = on ] && return 0
+      [ "$(ork_cfg_third_party "$wt")" = on ] && return 0
       ork_need_approval "$rd" override third_party;;
     *) echo "ork: unknown third_party_code policy '$pol'" >&2; exit 1;;
   esac
@@ -516,11 +525,15 @@ ork_writer_lock() {
 
 # ork_writer_unlock <writers-dir> : release the writer lock held by this process (see ork_writer_lock).
 # The helper sees the release marker and exits, which drops the flock; a release never removes a lock
-# another acquire just claimed.
+# another acquire just claimed. If the marker cannot be written (a full/read-only config filesystem),
+# terminate the helper directly and reap it: the flock is released when it exits, so the dispatch can
+# never hang here while still holding the lock.
 ork_writer_unlock() {
   local pid="${ORK_WRITER_LOCK_PID:-}" rel="${ORK_WRITER_LOCK_REL:-}" ready="${ORK_WRITER_LOCK_READY:-}"
   if [ -n "$pid" ]; then
-    : > "$rel" 2>/dev/null || true
+    if ! : > "$rel" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     rm -f "$ready" "$rel" 2>/dev/null || true
   fi

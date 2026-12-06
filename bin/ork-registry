@@ -130,6 +130,8 @@ def main(argv):
             return die("unexpected argument %r\n\n%s" % (args[0], USAGE))
         return {"path": cmd_path, "list": cmd_list, "validate": cmd_validate,
                 "families": cmd_families, "routing-table": cmd_routing_table}[cmd](reg)
+    except R.AmbiguousLookup as exc:
+        return die(str(exc))
     except KeyError as exc:
         return die("unknown instrument %s" % exc)
 

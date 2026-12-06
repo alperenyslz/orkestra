@@ -36,7 +36,10 @@ def route_logic():
 
 def third_party_allowed(rd):
     """True when a third-party fix owner may be dispatched without an approval, mirroring ork_third_party_gate:
-    policy `on`, or policy `ask` with the repo's `deepseek: on`."""
+    the repo's `third_party: off` (legacy `deepseek: off`) always forbids; otherwise policy `on` allows,
+    and policy `ask` allows when the repo says `on`."""
+    if P.third_party(rd) == "off":
+        return False
     pol = "ask"
     try:
         pol = PF.effective(rd).get("third_party_code", "ask")
@@ -44,7 +47,7 @@ def third_party_allowed(rd):
         pol = "ask"
     if pol == "on":
         return True
-    return pol == "ask" and P.cfg(rd, "deepseek") == "on"
+    return pol == "ask" and P.third_party(rd) == "on"
 
 
 def eligible(inst, allow_tp):

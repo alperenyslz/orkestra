@@ -8,3 +8,4 @@
 - Configure third-party code access, API secret storage, usage budgets, and opt-in account pooling.
 - Diagnose setup with the doctor report and inspect usage by run.
 - Add setup, instrument, security, cost, troubleshooting, and contribution guides.
+- Drain running dispatches before upgrading the kit: the writer-lock protocol changed (an `fcntl` flock held by a helper, released when the holder exits).

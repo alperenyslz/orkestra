@@ -46,8 +46,8 @@ DENY = ["1.7b", "lfm-", "particle-1", "flint-", "inkling", "ling-", "dots-"]
 TASK_KIND = {"boilerplate": "code", "tests": "code", "summarize": "text", "docs": "text",
              "commit-msg": "text", "generic": "text", "digest": "text", "report": "text"}
 # Script-initiated calls (ork-wt commit messages, task digests, ork-report drafts) must honor the
-# repo's `deepseek: off` switch by staying first-party; a conductor's manual `--task generic` text
-# dispatch keeps the legacy "skip Deploy, use OpenRouter free" behavior.
+# repo's `third_party: off` switch (legacy `deepseek: off`) by staying first-party; a conductor's
+# manual `--task generic` text dispatch keeps the legacy "skip Deploy, use OpenRouter free" behavior.
 AUTO_TASKS = ("commit-msg", "digest", "report")
 SYSTEM = {
     "summarize": "Summarize the input for a senior engineer. Bullet points, keep every number, name, path and error verbatim. No filler.",
@@ -223,31 +223,51 @@ class Truncated(RuntimeError):
         super().__init__(msg); self.usage = usage
 
 
-def repo_cfg(path, key):
-    """value of 'key:' in <repo>/.orkestra/config.md for a path under <repo>/.orkestra/runs/ ('' if none)"""
+def repo_for(path, explicit):
+    """The repo root for `path`: an explicit --repo wins, else the path's .orkestra/runs/ prefix ('' if none)."""
+    if explicit:
+        return explicit
     m = re.search(r"^(.*)/\.orkestra/runs/", str(Path(path).resolve()))
-    if not m:
+    return m.group(1) if m else ""
+
+
+def cfg_val(repo, key):
+    """First token of `key:` in <repo>/.orkestra/config.md ('' if none or a <placeholder>)."""
+    if not repo:
         return ""
     try:
-        for line in (Path(m.group(1)) / ".orkestra/config.md").read_text().splitlines():
-            mm = re.match(rf"^{key}:\s*(\S+)", line)
-            if mm and not mm.group(1).startswith("<"):
-                return mm.group(1)
+        repo = os.fspath(repo)
+    except TypeError:
+        return ""
+    try:
+        for line in (Path(repo) / ".orkestra/config.md").read_text().splitlines():
+            m = re.match(rf"^{key}:\s*(\S+)", line)
+            if m and not m.group(1).startswith("<"):
+                return m.group(1)
     except OSError:
         pass
     return ""
 
 
+def tp_off(repo):
+    """True when the repo excludes third-party text: `third_party: off` wins, `deepseek: off` is the legacy alias."""
+    v = cfg_val(repo, "third_party")
+    if not v:
+        v = cfg_val(repo, "deepseek")
+    return v == "off"
+
+
 def cmd_gen(a):
     for pth in (a.out, a.inp):
-        if pth != "-" and repo_cfg(pth, "cheap_text") == "off" and os.environ.get("ORK_OR_FORCE") != "1":
+        repo = repo_for(pth, a.repo)
+        if pth != "-" and cfg_val(repo, "cheap_text") == "off" and os.environ.get("ORK_OR_FORCE") != "1":
             sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'cheap_text: off'")
-        if pth != "-" and repo_cfg(pth, "deepseek") == "off":
+        if pth != "-" and tp_off(repo):
             if a.task in AUTO_TASKS and os.environ.get("ORK_OR_FORCE") != "1":
-                sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'deepseek: off' "
-                         "(automatic text calls stay first-party)")
+                sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'third_party: off' "
+                         "(legacy 'deepseek: off') (automatic text calls stay first-party)")
             if a.provider != "openrouter":
-                a.provider = "openrouter"  # deepseek: off keeps code away from Deploy too
+                a.provider = "openrouter"  # third_party: off keeps code away from Deploy too
     text = sys.stdin.read() if a.inp == "-" else Path(a.inp).read_text()
     for pat in SECRET_PATTERNS:
         if re.search(pat, text):
@@ -353,6 +373,7 @@ def main():
     g.add_argument("--out", required=True)
     g.add_argument("--model")
     g.add_argument("--provider", default="auto", choices=["auto", "deploy", "openrouter"])
+    g.add_argument("--repo")
     g.add_argument("--run")
     g.add_argument("--max-tokens", type=int, default=8000)
     m = sp.add_parser("models")

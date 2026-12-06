@@ -63,6 +63,8 @@ Exit 2: drop to the cheap default or state the reason. Exit 7: reroute as the me
 Every override and reason is logged in the run folder (`*_justify.log`, `*_overrides.log`) and goes into the report.
 Not enforceable by scripts: `claude-agent` instruments and the conductor itself, and calls to an instrument made outside orkestra. Those rely on SKILL.md rules.
 
+Upgrading the kit: let running dispatches finish first (drain them). The writer-lock protocol changed (an `fcntl` flock held by a helper, released when the holder exits); mixing an old kit's marker-based writers with a new kit's flock writers in one run can leave two writers believing they hold the lock.
+
 ## Decision rules (first match wins)
 1. Risky FILES (security, auth, tokens, secrets, payments, migrations, permissions: `risky.txt` words in the path, or config `risky_paths:`): only those files go to the instrument with the `risky` strength, as their own subtask (`<id>-risky`). The rest of the same feature is routed by rules 2-4. Every diff touching a risky file gets a security-focused review (`ork-gate` decision `review-risky`, never skipped). Concurrency logic with an unclear solution: the `backend-hard` strength (rule 4, hard). A fuzzy spec: ask the user (max 3 questions) before routing; the `risky` instrument only if it stays fuzzy.
    `ork-route` applies rules 1-4 deterministically: pipe the subtasks into it (`id<TAB>text<TAB>files`), paste its rows into the plan and change only what is wrong (say why).
@@ -141,7 +143,7 @@ Brief text order is stable-first (context.md, frozen tests, tablet, then the tas
 - Peak pricing hours for a paid provider: the scripts apply them; you do not compute them by hand.
 - Fix tasks (`ork-fixbrief` briefs carry `<!-- ork:fix -->`; or a brief file named `fix*`) run on the `fix-loop` instrument's fastest provider first: the user waits on fix loops.
 - Paid budget reached (exit 7): route to a non-paid instrument, or ask the user. `ork-usage --spent --run <run-id>` shows the run's spend.
-- Never send secrets, `.env` files, keys or customer data to any instrument with `third_party = true`. The text adapter refuses inputs that look like secrets. The builtin third-party adapters that enforce a sandbox (the `ork-ds` API runners) are sandboxed (writes only to the worktree + git dir; no reads of `~/.ssh`, keychains, `~/.codex`, `~/.gemini`, `~/.claude`, `~/.config/orkestra`); a `kind = "cli"` third-party instrument runs its template through an ordinary `bash -c` with the caller's filesystem permissions, so treat it as unsandboxed. Every third-party instrument sees the whole worktree and has network access: keep secret files out of `worktree_copy`, and honor `deepseek: off` in config (the generic switch; the scripts refuse with exit 6/7 and the text adapter skips its paid provider). A third-party instrument that cannot read `.env*` files under `~` means tasks that need `worktree_copy` secrets go to non-third-party instruments.
+- Never send secrets, `.env` files, keys or customer data to any instrument with `third_party = true`. The text adapter refuses inputs that look like secrets. The builtin third-party adapters that enforce a sandbox (the `ork-ds` API runners) are sandboxed (writes only to the worktree + git dir; no reads of `~/.ssh`, keychains, `~/.codex`, `~/.gemini`, `~/.claude`, `~/.config/orkestra`); a `kind = "cli"` third-party instrument runs its template through an ordinary `bash -c` with the caller's filesystem permissions, so treat it as unsandboxed. Every third-party instrument sees the whole worktree and has network access: keep secret files out of `worktree_copy`, and honor `third_party: off` in config (the generic switch; legacy alias `deepseek: off`; the scripts refuse with exit 6/7 and the text adapter skips its paid provider). A third-party instrument that cannot read `.env*` files under `~` means tasks that need `worktree_copy` secrets go to non-third-party instruments.
 - Keys live in macOS Keychain or env; never print them.
 
 ## Brief quality checklist
@@ -152,7 +154,7 @@ Run-wide facts (stack, contracts, conventions, never-touch, verify) go once into
 - `ork-wt commit <worktree>` without a message: the message is written from the staged diff (`commit-msg`).
 - `ork-report <run-dir>`: facts file + report draft for step 7.
 - The text adapter never accepts a reply cut at `max_tokens`: same model once more with 2x tokens, then the next model. Default `--max-tokens` 8000.
-All of these honor `cheap_text: off` / `deepseek: off` and the secret filter; when refused they fall back to plain text (log tail, generic commit message, facts file).
+All of these honor `cheap_text: off` / `third_party: off` (legacy `deepseek: off`) and the secret filter; when refused they fall back to plain text (log tail, generic commit message, facts file).
 
 ## Task results (scripts, not transcripts)
 Every `run` ends with one line: `ORK_RESULT {"result": "pass|accept-fail|holdout-fail|no-change|tool-fail|done-unchecked|tests-tampered", "lines", "files", ...}`.

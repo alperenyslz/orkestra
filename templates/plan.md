@@ -7,7 +7,9 @@
 In `context.md` (written once, prepended to every brief by the scripts). Summarize here in 1-3 lines.
 
 ## Subtasks
-<!-- Rows: start from `ork-route` output; change only what is wrong and say why. -->
+<!-- Rows: start from `ork-route` output; change only what is wrong and say why. The `owner` column is the
+     instrument name or display label `ork-route` printed; `ork-run` resolves an unambiguous label and rejects
+     an ambiguous one (use `ork-registry list` for the canonical name). -->
 | id | owner | model | effort | tier | why this pick (required if expensive) | files | depends | acceptance |
 |---|---|---|---|---|---|---|---|---|
 | t0 | DeepSeek | deepseek-flash | — | cheap pay-as-you-go | tests-first: acceptance criteria as failing tests (frozen automatically when t0 finishes) | <test paths> | — | tests compile, fail for the right reason |

@@ -35,6 +35,16 @@ def cfg(path, key):
     return ""
 
 
+def third_party(path):
+    """Effective provider-neutral third-party switch: `third_party:` wins, `deepseek:` is the legacy alias.
+    Returns the first token ('on' / 'off') or '' when neither key is set."""
+    for key in ("third_party", "deepseek"):
+        v = cfg(path, key).split()
+        if v:
+            return v[0]
+    return ""
+
+
 def risky_words():
     words = set()
     for p in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "risky.txt"), os.path.join(KIT, "risky.txt")):
