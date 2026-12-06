@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+        python:
+          - "3.9"
+          - "3.12"
+    env:
+      ORK_SECRET_BACKENDS: file
+      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: syntax check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          bash -n scripts/ci-local.sh
+          for f in bin/*; do
+            [ -f "$f" ] || continue
+            first=$(head -n 1 "$f")
+            case "$first" in
+              *python*) python -m py_compile "$f" ;;
+              *bash*|*/sh*) bash -n "$f" ;;
+              *)
+                case "$f" in
+                  *.py) python -m py_compile "$f" ;;
+                  *.sh) bash -n "$f" ;;
+                esac
+                ;;
+            esac
+          done
+
+      - name: tests
+        run: python -m unittest discover -s tests -v
+
+      - name: flake check
+        run: python -m unittest discover -s tests -v
+
+      - name: install smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" bash install.sh --local "$GITHUB_WORKSPACE" --no-ripwire --no-setup
+          export HOME="$RUNNER_TEMP/home"
+          export PATH="$HOME/.local/bin:$PATH"
+          ork-doctor --report
+          ork-setup --print-answers-template > "$RUNNER_TEMP/a.toml"
+          ork-setup --answers "$RUNNER_TEMP/a.toml" --dry-run
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

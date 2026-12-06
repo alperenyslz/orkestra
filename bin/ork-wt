@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# ork-wt: git worktree helper for orkestra runs.
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+
+usage() {
+  cat <<'EOF'
+ork-wt new <run> <task> [--from <t>] create worktree + branch ork/<run>/<task>, print path
+                                     --from: start from task <t>'s branch (e.g. tests-first t0) instead of the base
+ork-wt commit <worktree> [msg]       commit all changes in a worktree (no-op if clean); no msg = written by
+                                     a cheap text model from the staged diff (ork-or commit-msg), else a plain one
+ork-wt integrate <run> [task...]     merge task branches into orkestra/<run>, print its worktree
+                                     (predicts conflicts first; merges through weave when installed, see below)
+ork-wt overlap <run> [task...]       early conflict check while tasks still run: OVERLAP = two task branches would
+                                     conflict (git merge-tree, weave-aware); TOUCH = two worktrees changed the same
+                                     file (committed or not). Last line: ORK_OVERLAP {"conflicts":[...],"touch":[...]}
+ork-wt finish <run>                  merge orkestra/<run> into the base branch, clean up
+ork-wt abort <run>                   remove the run's worktrees and branches (discards work)
+ork-wt list [run]                    list orkestra worktrees
+ork-wt clean [--days N] [--yes]      old finished run folders (default 30 days); dry-run unless --yes
+Exit 5 from new/integrate: worktree created, but worktree_setup failed (see printed log path).
+Merge driver (config merge_driver: auto|weave|git, default auto): with weave-driver on PATH (brew install weave),
+orkestra's own merges (integrate, overlap) use weave's entity-level merge: two agents adding different functions to
+one file no longer conflict. Applied per command (git -c ...), so the user's repo config and own merges are untouched.
+EOF
+}
+
+# Main repo root even when called from inside a worktree.
+root() {
+  local common
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "not a git repo"
+  dirname "$common"
+}
+
+ensure_exclude() {
+  local r="$1" ex="$1/.git/info/exclude"
+  mkdir -p "$(dirname "$ex")"; touch "$ex"
+  for p in ".orkestra/runs/" ".orkestra/wt/" ".orkestra/tablet.jsonl" "ORKESTRA_TASK.md"; do
+    grep -qxF "$p" "$ex" || echo "$p" >> "$ex"
+  done
+}
+
+# value of "key:" in .orkestra/config.md ("" if missing or a <placeholder>)
+cfg() { # <root> <key>
+  local v
+  v="$(sed -n "s/^$2:[[:space:]]*//p" "$1/.orkestra/config.md" 2>/dev/null | head -1)"
+  case "$v" in "<"*) v="";; esac
+  printf '%s' "$v"
+}
+
+# link_dir <src-dir> <dst-dir> : make <dst-dir> a real directory holding one symlink per top-level entry of <src-dir>
+# (parallel-code's worktree-node-modules). Reads resolve into the main checkout, so no install per worktree; dot-entries
+# other than package-manager metadata (.bin, .pnpm, lock/state files) are tool caches (.vite, .cache, ...) and are NOT
+# linked, so tools write their own cache in the worktree instead of through a link into the main checkout. An installer
+# run inside the worktree replaces the links it touches with real directories; the main checkout is not changed.
+ORK_LINK_DOT_ALLOW=" .bin .pnpm .package-lock.json .modules.yaml .yarn-integrity .yarn-state.yml "
+link_dir() {
+  local src="$1" dst="$2" e n
+  mkdir -p "$dst"
+  for e in "$src"/* "$src"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    n="$(basename "$e")"
+    case "$n" in .*) case "$ORK_LINK_DOT_ALLOW" in *" $n "*) ;; *) continue;; esac;; esac
+    [ -e "$dst/$n" ] || [ -L "$dst/$n" ] || ln -s "$e" "$dst/$n"
+  done
+}
+
+# copy git-ignored files, link git-ignored dependency dirs and run setup in a fresh worktree; returns 5 if setup failed
+prepare_wt() { # <root> <worktree> <run> <name>
+  local R="$1" wt="$2" f setup log
+  for f in $(cfg "$R" worktree_copy); do
+    [ -e "$R/$f" ] || { echo "ork-wt: worktree_copy: $f not found, skipped" >&2; continue; }
+    if git -C "$R" check-ignore -q "$f"; then
+      mkdir -p "$wt/$(dirname "$f")"; cp -Rp "$R/$f" "$wt/$f"
+    else
+      echo "ork-wt: worktree_copy: $f is not git-ignored, skipped (would be committed)" >&2
+    fi
+  done
+  for f in $(cfg "$R" worktree_link); do
+    f="${f%/}"
+    [ -d "$R/$f" ] || { echo "ork-wt: worktree_link: $f not found in the main checkout, skipped (install there first)" >&2; continue; }
+    if git -C "$R" check-ignore -q "$f"; then
+      link_dir "$R/$f" "$wt/$f"
+    else
+      echo "ork-wt: worktree_link: $f is not git-ignored, skipped (links would be committed)" >&2
+    fi
+  done
+  setup="$(cfg "$R" worktree_setup)"
+  if [ -n "$setup" ]; then
+    log="$R/.orkestra/runs/$3/logs/setup-$4.log"; mkdir -p "$(dirname "$log")"
+    if ! (cd "$wt" && sh -c "$setup") >"$log" 2>&1; then
+      echo "ork-wt: worktree_setup failed in $wt, log: $log" >&2
+      return 5
+    fi
+  fi
+  return 0
+}
+
+# weave (Ataraxy-Labs/weave, MIT): entity-level merge driver. WEAVE_GIT holds the extra `git -c ...` args for
+# orkestra's merges; empty = plain git. The attribute list (one `*.ext merge=weave` per supported language) is
+# captured once from `weave setup --global` run against a throwaway HOME, so no user config file is written.
+WEAVE_GIT=()
+weave_init() { # <root>
+  local mode attr tmp
+  mode="$(cfg "$1" merge_driver | awk '{print $1}')"; mode="${mode:-auto}"
+  [ "$mode" = git ] && return 0
+  if ! command -v weave-driver >/dev/null || ! command -v weave >/dev/null; then
+    [ "$mode" = weave ] && echo "ork-wt: merge_driver: weave, but weave/weave-driver not on PATH (brew install weave); using git" >&2
+    return 0
+  fi
+  attr="$ORK_CONF/weave.attributes"
+  if [ ! -s "$attr" ] || [ "$(command -v weave)" -nt "$attr" ]; then
+    tmp="$(mktemp -d)"
+    (cd "$tmp" && HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" GIT_CONFIG_GLOBAL="$tmp/.gitconfig" weave setup --global) >/dev/null 2>&1 || true
+    if [ -s "$tmp/.config/git/attributes" ] && grep -q 'merge=weave' "$tmp/.config/git/attributes"; then
+      grep 'merge=weave' "$tmp/.config/git/attributes" > "$attr.tmp" && mv "$attr.tmp" "$attr"
+    fi
+    rm -rf "$tmp"
+  fi
+  [ -s "$attr" ] || { echo "ork-wt: could not read weave's file types; using git merge" >&2; return 0; }
+  WEAVE_GIT=(-c merge.weave.name=weave -c "merge.weave.driver=weave-driver %O %A %B %L %P" -c "core.attributesFile=$attr")
+}
+
+# overlap_report <root> <run> <task...> : predicted conflicts between task branches (and with the integration branch)
+# plus files changed in two live worktrees. Prints lines and ORK_OVERLAP json; returns 0.
+overlap_report() {
+  local R="$1" run="$2"; shift 2
+  local -a refs=(); local t a b i j files conf="" touch="" ibr="orkestra/$run"
+  for t in "$@"; do git -C "$R" show-ref --quiet "refs/heads/ork/$run/$t" && refs+=("$t"); done
+  git -C "$R" show-ref --quiet "refs/heads/$ibr" && refs+=("_integration")
+  ref_of() { if [ "$1" = _integration ]; then echo "$ibr"; else echo "ork/$run/$1"; fi; }
+  for ((i = 0; i < ${#refs[@]}; i++)); do
+    for ((j = i + 1; j < ${#refs[@]}; j++)); do
+      a="$(ref_of "${refs[$i]}")"; b="$(ref_of "${refs[$j]}")"
+      git -C "$R" merge-base --is-ancestor "$a" "$b" 2>/dev/null && continue
+      git -C "$R" merge-base --is-ancestor "$b" "$a" 2>/dev/null && continue
+      files="$(git ${WEAVE_GIT[@]+"${WEAVE_GIT[@]}"} -C "$R" merge-tree --write-tree --name-only --no-messages "$a" "$b" 2>/dev/null | tail -n +2 | tr '\n' ' ')" && continue
+      echo "OVERLAP ${refs[$i]} ${refs[$j]}: ${files:-?}"
+      conf="$conf{\"a\":\"${refs[$i]}\",\"b\":\"${refs[$j]}\",\"files\":\"${files% }\"},"
+    done
+  done
+  # live worktrees: files changed vs the run base, committed or not
+  local base wt td="$(mktemp -d)"; base="$(base_of "$R" "$run")"
+  for wt in "$R/.orkestra/wt/$run"/*; do
+    [ -d "$wt" ] && [ "$(basename "$wt")" != _integration ] || continue
+    { git -C "$wt" diff --name-only "$base" 2>/dev/null; git -C "$wt" ls-files --others --exclude-standard 2>/dev/null; } | sort -u > "$td/$(basename "$wt")"
+  done
+  for a in "$td"/*; do for b in "$td"/*; do
+    [ -e "$a" ] && [ "$a" \< "$b" ] || continue
+    files="$(comm -12 "$a" "$b" | tr '\n' ' ')"
+    [ -n "$files" ] || continue
+    echo "TOUCH $(basename "$a") $(basename "$b"): $files"
+    touch="$touch{\"a\":\"$(basename "$a")\",\"b\":\"$(basename "$b")\",\"files\":\"${files% }\"},"
+  done; done
+  rm -rf "$td"
+  echo "ORK_OVERLAP {\"weave\":$([ ${#WEAVE_GIT[@]} -gt 0 ] && echo true || echo false),\"conflicts\":[${conf%,}],\"touch\":[${touch%,}]}"
+}
+
+base_of() { # <root> <run>
+  local f="$1/.orkestra/runs/$2/base"
+  if [ -f "$f" ]; then cat "$f"; else git -C "$1" symbolic-ref --short HEAD; fi
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  new)
+    from=""
+    if [ $# -eq 4 ] && [ "$3" = --from ]; then from="$4"; set -- "$1" "$2"; fi
+    [ $# -eq 2 ] || { usage; exit 1; }
+    run="$1"; task="$2"; R="$(root)"; rd="$R/.orkestra/runs/$run"
+    autonomy="$(ork_policy autonomy "$R")"
+    mkdir -p "$rd"
+    # Creating the worktree needs the plan approval. Dispatch checks the task approval separately.
+    [ "$autonomy" = auto-local ] || ork_need_approval "$rd" plan -
+    ensure_exclude "$R"
+    mkdir -p "$rd/logs"
+    [ -f "$R/.orkestra/runs/$run/base" ] || git -C "$R" symbolic-ref --short HEAD > "$R/.orkestra/runs/$run/base"
+    base="$(base_of "$R" "$run")"
+    if [ -n "$from" ]; then
+      base="ork/$run/$from"
+      git -C "$R" rev-parse --verify --quiet "refs/heads/$base" >/dev/null || die "no branch $base (run task $from first)"
+    fi
+    wt="$R/.orkestra/wt/$run/$task"; br="ork/$run/$task"
+    if [ -d "$wt" ]; then echo "$wt"; exit 0; fi
+    git -C "$R" worktree add -q -b "$br" "$wt" "$base" >&2
+    rc=0; prepare_wt "$R" "$wt" "$run" "$task" || rc=$?
+    echo "$wt"; exit $rc
+    ;;
+  commit)
+    [ $# -ge 1 ] && [ $# -le 2 ] || { usage; exit 1; }
+    wt="$1"; msg="${2:-}"
+    git -C "$wt" add -A
+    if git -C "$wt" diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+    if [ -z "$msg" ]; then
+      # run folder of this worktree (.orkestra/wt/<run>/<task>) holds the temp files, so ork-or sees the repo config
+      wtabs="$(cd "$wt" && pwd)"; task="$(basename "$wtabs")"; run="$(basename "$(dirname "$wtabs")")"
+      rdir="$(dirname "$(dirname "$(dirname "$wtabs")")")/runs/$run"
+      [ -d "$rdir" ] || rdir="$(mktemp -d)"
+      { git -C "$wt" diff --cached --stat | tail -40; echo; git -C "$wt" diff --cached | head -400 | cut -c1-300; } > "$rdir/commit-$task.in"
+      if python3 "$ORK_SELF_DIR/ork-or" gen --task commit-msg --in "$rdir/commit-$task.in" --out "$rdir/commit-$task.msg" \
+           --max-tokens 2000 >/dev/null 2>&1 && [ -s "$rdir/commit-$task.msg" ]; then
+        msg="$(sed -e '/^```/d' "$rdir/commit-$task.msg")"
+      else
+        msg="orkestra: $task ($(git -C "$wt" diff --cached --name-only | wc -l | tr -d ' ') files)"
+      fi
+      rm -f "$rdir/commit-$task.in"
+    fi
+    git -C "$wt" commit -q -m "$msg" && git -C "$wt" log -1 --oneline
+    ;;
+  integrate)
+    [ $# -ge 1 ] || { usage; exit 1; }
+    run="$1"; shift; R="$(root)"
+    # bash 3.2 (macOS) compatible: no mapfile
+    if [ $# -eq 0 ]; then
+      set -- $(git -C "$R" for-each-ref --format='%(refname:short)' "refs/heads/ork/$run/" | sed "s#^ork/$run/##" | sort)
+    fi
+    missing=0
+    for t in "$@"; do
+      br="ork/$run/$t"
+      if ! git -C "$R" rev-parse --verify --quiet "refs/heads/$br" >/dev/null 2>&1; then
+        echo "ork-wt: task branch $br not found; run ork-wt new $run $t first" >&2
+        missing=1
+      fi
+    done
+    [ "$missing" -eq 0 ] || exit 1
+    base="$(base_of "$R" "$run")"
+    ibr="orkestra/$run"; iwt="$R/.orkestra/wt/$run/_integration"
+    if [ ! -d "$iwt" ]; then
+      if git -C "$R" show-ref --quiet "refs/heads/$ibr"; then git -C "$R" worktree add -q "$iwt" "$ibr" >&2
+      else git -C "$R" worktree add -q -b "$ibr" "$iwt" "$base" >&2; fi
+      prepare_wt "$R" "$iwt" "$run" _integration || setup_rc=$?
+    fi
+    weave_init "$R"
+    overlap_report "$R" "$run" "$@" | grep -v '^TOUCH' | sed 's/^/predicted: /' >&2 || true
+    for t in "$@"; do
+      br="ork/$run/$t"
+      if git -C "$iwt" merge-base --is-ancestor "$br" HEAD 2>/dev/null; then continue; fi
+      if ! git ${WEAVE_GIT[@]+"${WEAVE_GIT[@]}"} -C "$iwt" merge -q --no-ff -m "orkestra: merge $t" "$br" >&2; then
+        echo "CONFLICT merging $br in $iwt:" >&2
+        git -C "$iwt" diff --name-only --diff-filter=U >&2
+        [ ${#WEAVE_GIT[@]} -gt 0 ] && echo "weave: real conflicts only; each marker carries a refused_by: reason. For the resolver brief: weave explain <file> (per-hunk detail), then weave check after resolving (exit 0 = no lost or duplicated entity)." >&2
+        echo "$iwt"; exit 2
+      fi
+    done
+    echo "$iwt"; exit "${setup_rc:-0}"
+    ;;
+  overlap)
+    [ $# -ge 1 ] || { usage; exit 1; }
+    run="$1"; shift; R="$(root)"
+    if [ $# -eq 0 ]; then
+      set -- $(git -C "$R" for-each-ref --format='%(refname:short)' "refs/heads/ork/$run/" | sed "s#^ork/$run/##" | sort)
+    fi
+    weave_init "$R"
+    overlap_report "$R" "$run" "$@"
+    ;;
+  clean)
+    days=30; yes=0
+    while [ $# -gt 0 ]; do case "$1" in --days) days="$2"; shift;; --yes) yes=1;; esac; shift; done
+    R="$(root)"; n=0
+    for d in "$R"/.orkestra/runs/*/; do
+      [ -d "$d" ] || continue; run="$(basename "$d")"
+      [ -n "$(find "$d" -maxdepth 0 -mtime +"$days" 2>/dev/null)" ] || continue
+      if [ -d "$R/.orkestra/wt/$run" ] || git -C "$R" show-ref --quiet "refs/heads/orkestra/$run"; then
+        echo "open (not removed): $run  -> finish or: ork-wt abort $run"; continue
+      fi
+      n=$((n+1))
+      if [ $yes = 1 ]; then rm -rf "$d" && echo "removed $run"; else echo "would remove $run ($(du -sh "$d" | cut -f1))"; fi
+    done
+    [ $n -gt 0 ] && [ $yes = 0 ] && echo "run again with --yes to delete"
+    [ $n -eq 0 ] && echo "nothing to clean (older than $days days)"
+    exit 0
+    ;;
+  finish)
+    [ $# -eq 1 ] || { usage; exit 1; }
+    run="$1"; R="$(root)"; rd="$R/.orkestra/runs/$run"
+    merge_main="$(ork_policy merge_main "$R")"
+    if [ "$merge_main" = never ]; then
+      echo "NEEDS APPROVAL: policy forbids merging into the base branch (merge_main=never)." >&2
+      exit 9
+    fi
+    ork_need_approval "$rd" merge "$run"
+    base="$(base_of "$R" "$run")"; ibr="orkestra/$run"
+    [ "$(git -C "$R" symbolic-ref --short HEAD)" = "$base" ] || die "main checkout is not on $base"
+    [ -z "$(git -C "$R" status --porcelain --untracked-files=no)" ] || die "main checkout has uncommitted changes"
+    git -C "$R" merge -q --no-ff -m "orkestra: $run" "$ibr"
+    for wt in "$R/.orkestra/wt/$run"/*; do [ -d "$wt" ] && git -C "$R" worktree remove --force "$wt"; done
+    for b in $(git -C "$R" for-each-ref --format='%(refname:short)' "refs/heads/ork/$run/"); do git -C "$R" branch -q -D "$b"; done
+    git -C "$R" branch -q -d "$ibr"
+    git -C "$R" worktree prune
+    echo "merged $ibr into $base"; git -C "$R" log -1 --oneline
+    ;;
+  abort)
+    [ $# -eq 1 ] || { usage; exit 1; }
+    run="$1"; R="$(root)"
+    for wt in "$R/.orkestra/wt/$run"/*; do [ -d "$wt" ] && git -C "$R" worktree remove --force "$wt"; done
+    for b in $(git -C "$R" for-each-ref --format='%(refname:short)' "refs/heads/ork/$run/" "refs/heads/orkestra/$run"); do git -C "$R" branch -q -D "$b"; done
+    git -C "$R" worktree prune
+    echo "aborted $run"
+    ;;
+  list)
+    R="$(root)"; git -C "$R" worktree list | grep "/.orkestra/wt/${1:-}" || true
+    ;;
+  *) usage; exit 1;;
+esac

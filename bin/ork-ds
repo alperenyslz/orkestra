@@ -1,0 +1,636 @@
+#!/usr/bin/env bash
+# ork-ds: DeepSeek coder. Runs a headless Claude Code process whose model is DeepSeek, inside a worktree.
+#   ork-ds run   <worktree> <brief.md> <out.md>   write code (commits in the worktree)
+#   ork-ds proxy [start|stop|status]              local LiteLLM bridge for the Deploy.com fallback
+#   ork-ds review <worktree> <base> <out.md> [--full] read-only review (DeepSeek family; ork-gate picks it when
+#                                                 agy built the diff), incremental like ork-codex/ork-ui review
+#   ork-ds ping                                   check DeepSeek (and Deploy bridge) reachability
+# Providers (ORK_DS_PROVIDER): auto (default), deploy-first, deepseek-first, deepseek, deploy.
+#   auto = Deploy bridge first (deepseek-v4.1-flash, ~3x cheaper than the DeepSeek API: $0.10/$0.35 vs $0.30/$1.20
+#   per M tokens, and DeepSeek API doubles at peak), DeepSeek API as fallback when the first attempt left the worktree
+#   untouched. Exception: ORK_DS_MODEL=deepseek-v4-pro (Deploy has no pro) -> DeepSeek API first.
+#   No litellm or no Deploy key: the bridge fails fast and the DeepSeek API runs. Old order: ORK_DS_PROVIDER=deepseek-first.
+#   Fix tasks (brief has the `<!-- ork:fix -->` marker from ork-fixbrief, or its file name starts with "fix"):
+#   DeepSeek API first. The user waits on fix loops; the Deploy bridge is slower at equal quality.
+# Keys: DEEPSEEK_API_KEY / DEPLOY_API_KEY env, else the secret store (ork-secret): macOS Keychain, secret-tool or the
+#   0600 $ORK_CONF/secrets file, services orkestra-deepseek / orkestra-deploy.
+# Policy (ork-policy): budgets paid_usd_per_run / paid_usd_per_day (ORK_DS_BUDGET_RUN/_DAY may only lower them),
+#   third_party_code (off: REROUTE policy exit 7; ask: `override third_party` approval exit 9 unless the repo config
+#   says `deepseek: on`; on: allowed), autonomy (run: exit 9 without the approvals), max_parallel_writers, expensive quota.
+# Env: ORK_DS_MODEL (default deepseek-flash; deepseek-v4-pro for harder work), ORK_DS_TIMEOUT (s, default 1800),
+#      ORK_DEPLOY_BASE (default https://api-cdn.deploy.com/api/v1), ORK_DEPLOY_PROXY_PORT (default 4011)
+# Registry providers: ORK_DS_INSTRUMENT (default "deepseek") names an instrument in the registry (ork-registry).
+#   builtin deepseek = everything above, unchanged. kind anthropic-api | claude-code-proxy = headless Claude Code
+#   against base_url (ANTHROPIC_AUTH_TOKEN from the instrument's secret). kind openai-api = per-instrument LiteLLM
+#   proxy under $ORK_CONF/proxy/<name>/ (key only via env, config says os.environ/<VAR>), model alias ork-<name>.
+#   Missing secret: exit 4. third_party instrument + repo "deepseek: off": exit 7. Same sandbox and deny list.
+#   ork-ds providers [--instrument X]             dry run: provider<TAB>kind<TAB>base_url<TAB>model<TAB>key:present|missing
+# Exit 8: brief has no runnable "## Acceptance check" command (ORK_ACCEPT=0 = knowingly unchecked).
+# Exit 6: repo config says "deepseek: off" (refused; ORK_DS_FORCE=1 overrides, only with the user's OK).
+# Cost guards (run):
+#   deepseek-v4-pro needs ORK_DS_JUSTIFY="<reason>" (exit 2 without; logged to <run-dir>/ds_justify.log).
+#   Budget: paid spend (ork-usage --spent, upper bound) of this run >= ORK_DS_BUDGET_RUN (default 1.50 USD) or of the
+#   last 24h >= ORK_DS_BUDGET_DAY (default 5.00 USD): exit 7. ORK_DS_USER_OK="<what the user approved>" bypasses it
+#   (only after the user approved in chat; logged to <run-dir>/ds_overrides.log).
+#   --dry-run (or ORK_DS_DRY_RUN=1): run all checks, call nothing.
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+
+DS_BASE="https://api.deepseek.com/anthropic"
+DEPLOY_BASE="${ORK_DEPLOY_BASE:-https://api-cdn.deploy.com/api/v1}"
+PORT="${ORK_DEPLOY_PROXY_PORT:-4011}"
+PROXY_DIR="$ORK_CONF/litellm"
+PROXY_CFG="$PROXY_DIR/deploy.yaml"
+PROXY_PID="$PROXY_DIR/proxy.pid"
+PROXY_KEY="$PROXY_DIR/master.key"
+DEPLOY_ALIAS="deploy-deepseek-v4.1-flash"
+
+proxy_up() { curl -s -m 2 -o /dev/null "http://127.0.0.1:${1:-$PORT}/health/liveliness"; }
+
+# --- registry instrument (ORK_DS_INSTRUMENT) ---
+DS_INST="${ORK_DS_INSTRUMENT:-deepseek}"
+REG_BIN="$ORK_SELF_DIR/ork-registry"
+ds_field() { python3 "$REG_BIN" get "$DS_INST" "$1" 2>/dev/null || true; }
+DS_GENERIC=0; DS_KIND=builtin; G_USAGE_EXTRA=""; PX_DIR=""
+ds_resolve_kind() {
+  local k
+  if k="$(python3 "$REG_BIN" get "$DS_INST" kind 2>/dev/null)"; then DS_KIND="$k"
+  elif [ "$DS_INST" != deepseek ]; then die "ork-ds: instrument '$DS_INST' not found in the registry (ork-registry list)"
+  fi
+  case "$DS_KIND" in
+    builtin) [ "$DS_INST" = deepseek ] || [ "$(ds_field command)" = ork-ds ] \
+               || die "ork-ds: instrument '$DS_INST' is builtin but not run by ork-ds";;
+    anthropic-api|claude-code-proxy|openai-api) DS_GENERIC=1;;
+    *) die "ork-ds: instrument '$DS_INST' has kind '$DS_KIND', not supported by ork-ds";;
+  esac
+}
+
+# gen_load : fill G_* from the registry for a generic instrument (validates values that reach yaml/paths/env names).
+gen_load() {
+  G_BASE="$(ds_field base_url)"; G_VAR="$(ds_field secret)"; G_SVC="$(ds_field secret_service)"
+  G_TP="$(ds_field third_party)"; G_ROLES=",$(ds_field roles),"; G_PORT="$(ds_field proxy_port)"
+  G_TOOL="$(ds_field tools)"; G_TOOL="${G_TOOL%%,*}"; [ -n "$G_TOOL" ] || G_TOOL="$DS_INST"
+  [ -n "$G_SVC" ] || G_SVC="orkestra-$DS_INST"
+  G_MODEL="${ORK_DS_MODEL:-$(python3 "$REG_BIN" get "$DS_INST" models 2>/dev/null | sed -n 's/^default=\([^,]*\).*/\1/p')}"
+  case "$DS_INST" in *[!A-Za-z0-9._-]*|"") die "ork-ds: unsafe instrument name";; esac
+  case "$G_BASE" in http://*|https://*) ;; *) die "ork-ds: instrument '$DS_INST' needs base_url (http/https)";; esac
+  case "$G_BASE$G_MODEL" in *[[:space:]\"\'\\\$\`]*) die "ork-ds: unsafe character in base_url or model of '$DS_INST'";; esac
+  [ -n "$G_MODEL" ] || die "ork-ds: instrument '$DS_INST' has no models.default (or ORK_DS_MODEL)"
+  # keyless local endpoint (ollama, litellm on this machine): no secret configured and a loopback base_url -> a constant
+  # placeholder token (not a credential) travels where the key would
+  if [ -z "$G_VAR" ]; then
+    if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import _ork_setup as S; sys.exit(0 if S.is_loopback_url(sys.argv[2]) else 1)' "$ORK_SELF_DIR" "$G_BASE" 2>/dev/null; then
+      G_VAR=ORK_LOCAL_KEYLESS_TOKEN; export ORK_LOCAL_KEYLESS_TOKEN="${ORK_LOCAL_KEYLESS_TOKEN:-ork-local-keyless}"
+    fi
+  fi
+  case "$G_VAR" in ""|[0-9]*|*[!A-Za-z0-9_]*) die "ork-ds: instrument '$DS_INST' needs secret = <ENV_VAR_NAME>";; esac
+  if [ "$DS_KIND" = openai-api ]; then
+    if [ -z "$G_PORT" ] || [ "$G_PORT" = 0 ]; then
+      G_PORT=$(( 4100 + $(printf '%s' "$DS_INST" | cksum | awk '{print $1 % 100}') ))
+    fi
+    case "$G_PORT" in *[!0-9]*) die "ork-ds: bad proxy_port for '$DS_INST'";; esac
+  fi
+  # billing identity + price in force, stored with every usage record (ork-usage prices from the record)
+  G_USAGE_EXTRA="$(python3 "$ORK_SELF_DIR/ork-usage" --record-fields "$DS_INST" "$G_MODEL" || true)"
+}
+gen_key_state() { [ -n "$(ork_secret "$G_VAR" "$G_SVC")" ] && echo present || echo missing; }
+
+# ds_third_party_gate <third_party true|false> <wt> <run-dir> : policy third_party_code (strictest of the policy file,
+# the repo config and the env). off = REROUTE policy (exit 7); ask = needs a recorded `override third_party` approval
+# (exit 9) unless the repo's .orkestra/config.md says `deepseek: on`; on = allowed. Code only leaves for first-party
+# instruments (third_party false) without asking.
+ds_third_party_gate() {
+  ork_third_party_gate "$DS_INST" "$1" "$2" "$3"
+}
+
+# ds_builtin_tp : third_party flag of the builtin instrument. An instrument missing from a custom registry is
+# still third party (DeepSeek/Deploy are paid third-party APIs): only an explicit registry value overrides.
+ds_builtin_tp() {
+  local v; v="$(ds_field third_party)"
+  [ -n "$v" ] || v=true
+  printf '%s' "$v"
+}
+
+# gen_gate <code|review> <wt> <run-dir> : role, third-party/off, secret checks for a generic instrument (exit codes per brief)
+gen_gate() {
+  local role="$1" wt="$2"
+  case "$G_ROLES" in *",$role,"*) ;; *) echo "ds: instrument '$DS_INST' does not have role '$role'" >&2; exit 1;; esac
+  if [ "$G_TP" = true ] && [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "REROUTE policy: '$DS_INST' is third_party and this repo's .orkestra/config.md says 'deepseek: off' (exit 7); route to a non-third-party instrument" >&2
+    exit 7
+  fi
+  ds_third_party_gate "$G_TP" "$wt" "$3"
+  if [ "$(gen_key_state)" != present ]; then
+    echo "ds: no key for '$DS_INST' (exit 4): set env var $G_VAR or Keychain service $G_SVC (account orkestra)" >&2
+    exit 4
+  fi
+}
+
+# gen_expensive_guard <rd> <dry> <now> [defer] : registry-expensive models need ORK_DS_JUSTIFY (exit 2), logged. With
+# defer=1 (a writing run) the log line waits in DS_PENDING_LINE until the writer slot is held (ds_reserve).
+gen_expensive_guard() {
+  local rd="$1" dry="$2" now_ts="$3" defer="${4:-0}"
+  if python3 "$REG_BIN" expensive "$DS_INST" "$G_MODEL" "" >/dev/null 2>&1; then
+    if [ -z "${ORK_DS_JUSTIFY:-}" ]; then
+      echo "ds: REFUSED (exit 2): model $G_MODEL of '$DS_INST' is marked expensive in the registry." >&2
+      echo "  To proceed: ORK_DS_JUSTIFY=\"<one-line reason>\" ork-ds run ..." >&2
+      exit 2
+    fi
+    ORK_QUOTA_PRECHECK=1 ork_expensive_quota "$rd" "$wt"
+    ds_pick_log "$rd" "$dry" "$defer" "$(printf '%s\t%s\t%s' "$now_ts" "$G_MODEL" "$ORK_DS_JUSTIFY")"
+  fi
+}
+
+# ds_pick_log <rd> <dry> <defer> <line> : log an expensive pick atomically with a quota re-check, or park it for ds_reserve
+DS_PENDING_LINE=""
+ds_pick_log() {
+  [ "$2" = 1 ] && return 0
+  if [ "$3" = 1 ]; then DS_PENDING_LINE="$4"; return 0; fi
+  ork_expensive_reserve "$1" "$wt" "$1/ds_justify.log" "$4"
+}
+# ds_reserve <rd> : after the writer slot is held, reserve the parked expensive pick (exit 9 if the quota ran out meanwhile)
+ds_reserve() {
+  [ -z "$DS_PENDING_LINE" ] || ork_expensive_reserve "$1" "$wt" "$1/ds_justify.log" "$DS_PENDING_LINE"
+  DS_PENDING_LINE=""
+}
+
+# --- LiteLLM proxies (registry openai-api instruments and the Deploy.com bridge) ---------------------------------
+# One proxy per (instrument, port) with ONE master key and ONE model/credential at a time. Lifetime rule: a request
+# must never see its proxy's model or key swapped under it. Every request registers a use marker ($PX_DIR/use/<pid of
+# this ork-ds>) BEFORE it checks the proxy and keeps it until its claude call ends (px_release). A starter that needs a
+# different configuration first takes the old one out of service (removes proxy.fingerprint, so nobody new can join),
+# then replaces the proxy only when no other live marker exists; otherwise it restores the fingerprint and waits
+# (ORK_PROXY_WAIT seconds, default 1900 = a full request timeout + slack). Markers of dead pids are ignored.
+# Starts are serialized by start.lock (held for the start only, never for a request).
+# px_ctx_* sets: PX_DIR PX_CFG PX_PORT PX_ALIAS PX_MODEL PX_BASE PX_VAR PX_SVC PX_LABEL
+px_ctx_generic() {
+  PX_DIR="$ORK_CONF/proxy/$DS_INST"; PX_CFG="$PX_DIR/config.yaml"; PX_PORT="$G_PORT"; PX_ALIAS="ork-$DS_INST"
+  PX_MODEL="openai/$G_MODEL"; PX_BASE="$G_BASE"; PX_VAR="$G_VAR"; PX_SVC="$G_SVC"; PX_LABEL="proxy"
+}
+px_ctx_deploy() {
+  PX_DIR="$PROXY_DIR"; PX_CFG="$PROXY_CFG"; PX_PORT="$PORT"; PX_ALIAS="$DEPLOY_ALIAS"
+  PX_MODEL="custom_openai/deepseek-ai/deepseek-v4.1-flash-1017"; PX_BASE="$DEPLOY_BASE"
+  PX_VAR=DEPLOY_API_KEY; PX_SVC=orkestra-deploy; PX_LABEL="deploy proxy"
+}
+
+PX_MARK=""
+px_mark() { mkdir -p "$PX_DIR/use"; PX_MARK="$PX_DIR/use/$$"; : > "$PX_MARK"; }
+px_release() { [ -z "$PX_MARK" ] || rm -f "$PX_MARK"; PX_MARK=""; }
+
+# px_others_live : 0 when a live process other than this one still holds a use marker (dead ones are swept)
+px_others_live() {
+  local f p live=1
+  for f in "$PX_DIR/use"/*; do
+    [ -e "$f" ] || continue
+    p="${f##*/}"; [ "$p" != "$$" ] || continue
+    if kill -0 "$p" 2>/dev/null; then live=0; else rm -f "$f"; fi
+  done
+  return $live
+}
+
+# px_fingerprint <key> : hash of what the running proxy was started with (endpoint, model, key variable, credential,
+# salted by the master key). The hash is stored (mode 600); the key never is, and reaches openssl through stdin.
+px_fingerprint() {
+  printf '%s\n%s\n%s\n%s\n%s\n' "$PX_BASE" "$PX_MODEL" "$PX_VAR" "$(cat "$PX_DIR/master.key")" "$1" | openssl dgst -sha256 | awk '{print $NF}'
+}
+
+# px_reuse <key> : 0 when the proxy on PX_PORT is up AND was started for this exact configuration
+px_reuse() {
+  local mk="$PX_DIR/master.key" fpf="$PX_DIR/proxy.fingerprint"
+  proxy_up "$PX_PORT" && [ -s "$mk" ] && [ -s "$fpf" ] || return 1
+  [ "$(px_fingerprint "$1")" = "$(cat "$fpf")" ]
+}
+
+# px_start : make a proxy for the current configuration available to THIS process (marker held on success; the
+# caller calls px_release when its request is done). 0 ok, 4 litellm/key missing, 1 other failure.
+px_start() {
+  local key lock="$PX_DIR/start.lock" got i rc deadline
+  command -v litellm >/dev/null || { echo "$PX_LABEL: litellm not installed (uv tool install 'litellm[proxy]')" >&2; return 4; }
+  key="$(ork_secret "$PX_VAR" "$PX_SVC")"
+  [ -n "$key" ] || { echo "$PX_LABEL: no key (env $PX_VAR / Keychain service $PX_SVC)" >&2; return 4; }
+  mkdir -p "$(dirname "$PX_DIR")" "$PX_DIR/use"; chmod 700 "$(dirname "$PX_DIR")" "$PX_DIR" 2>/dev/null || true
+  deadline=$(( $(date +%s) + ${ORK_PROXY_WAIT:-1900} ))
+  while :; do
+    px_mark
+    if px_reuse "$key"; then return 0; fi
+    px_release
+    got=0
+    for i in $(seq 1 90); do
+      if mkdir "$lock" 2>/dev/null; then got=1; break; fi
+      [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null
+      sleep 1
+    done
+    [ $got = 1 ] || { echo "$PX_LABEL: start lock busy" >&2; return 1; }
+    rc=0; px_start_locked "$key" || rc=$?
+    rmdir "$lock" 2>/dev/null
+    [ $rc -eq 99 ] || return $rc
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "$PX_LABEL: another configuration is still serving requests on :$PX_PORT; gave up waiting" >&2; return 1
+    fi
+    sleep 2
+  done
+}
+
+# px_start_locked <key> : under start.lock. 99 = old configuration still in use, retry later.
+px_start_locked() {
+  local key="$1" mk="$PX_DIR/master.key" fpf="$PX_DIR/proxy.fingerprint" w
+  px_mark
+  if px_reuse "$key"; then return 0; fi
+  px_release
+  # take the old configuration out of service (nobody new can join it), then check nobody still uses it
+  [ ! -f "$fpf" ] || mv -f "$fpf" "$fpf.old"
+  if px_others_live; then [ ! -f "$fpf.old" ] || mv -f "$fpf.old" "$fpf"; return 99; fi
+  px_mark
+  if [ -f "$PX_DIR/proxy.pid" ]; then
+    local opid; opid="$(cat "$PX_DIR/proxy.pid" 2>/dev/null || true)"
+    case "$opid" in ""|*[!0-9]*) opid="";; esac
+    if [ -n "$opid" ]; then
+      kill "$opid" 2>/dev/null || true
+      for w in $(seq 1 "${ORK_PROXY_TERM_WAIT:-10}"); do kill -0 "$opid" 2>/dev/null || break; sleep 1; done
+      if kill -0 "$opid" 2>/dev/null; then   # ignored SIGTERM: do not leave two proxies fighting for the port
+        kill -9 "$opid" 2>/dev/null || true
+        for w in 1 2 3 4 5; do kill -0 "$opid" 2>/dev/null || break; sleep 1; done
+        if kill -0 "$opid" 2>/dev/null; then
+          px_release
+          echo "$PX_LABEL: old proxy (pid $opid) survived SIGKILL; not starting a new one on :$PX_PORT" >&2; return 1
+        fi
+      fi
+    fi
+    for w in $(seq 1 10); do proxy_up "$PX_PORT" || break; sleep 1; done
+  fi
+  rm -f "$PX_DIR/proxy.pid" "$fpf" "$fpf.old"
+  (umask 077; printf 'sk-%s' "$(openssl rand -hex 32)" > "$mk")
+  cat > "$PX_CFG" <<CFGEND
+model_list:
+  - model_name: $PX_ALIAS
+    litellm_params:
+      model: $PX_MODEL
+      api_base: $PX_BASE
+      api_key: os.environ/$PX_VAR
+litellm_settings:
+  drop_params: true
+CFGEND
+  # export in a subshell: the key never lands in argv; bound to localhost
+  ( export "$PX_VAR=$key" LITELLM_MASTER_KEY="$(cat "$mk")"
+    nohup litellm --config "$PX_CFG" --host 127.0.0.1 --port "$PX_PORT" >"$PX_DIR/proxy.log" 2>&1 & echo $! > "$PX_DIR/proxy.pid" )
+  for w in $(seq 1 30); do
+    if proxy_up "$PX_PORT"; then
+      (umask 077; px_fingerprint "$key" > "$fpf")
+      return 0
+    fi
+    sleep 1
+  done
+  px_release
+  echo "$PX_LABEL: did not come up, see $PX_DIR/proxy.log" >&2; return 1
+}
+
+gen_proxy_start() { px_ctx_generic; px_start; }
+
+# Deploy.com bridge (port 4011): same lifecycle and fingerprint as the registry proxies.
+proxy_start() {
+  px_ctx_deploy; px_start || return $?
+  echo "deploy proxy: running on :$PORT"
+}
+
+proxy_stop() {
+  [ -f "$PROXY_PID" ] && kill "$(cat "$PROXY_PID")" 2>/dev/null || true
+  rm -f "$PROXY_PID" "$PROXY_KEY" "$PROXY_DIR/proxy.fingerprint"; echo "deploy proxy: stopped"
+}
+
+# run_claude <provider> <wt> <prompt> <log> : 0 ok, non-zero fail. Sets MODEL_LABEL.
+run_claude() {
+  local prov="$1" wt="$2" prompt="$3" log="$4"
+  local gitdir; gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"
+  local -a envs args unsets=()
+  local gtoken="" apikey=""
+  if [ "$DS_GENERIC" = 1 ]; then
+    local m="$G_MODEL" base="$G_BASE"
+    if [ "$DS_KIND" = openai-api ]; then
+      gen_proxy_start >"$log" 2>&1 || { cat "$log" >&2; return 1; }
+      m="ork-$DS_INST"; base="http://127.0.0.1:$G_PORT"; gtoken="$(cat "$PX_DIR/master.key")"
+    else
+      gtoken="$(ork_secret "$G_VAR" "$G_SVC")"
+      [ -n "$gtoken" ] || { echo "no key for $DS_INST: env $G_VAR / Keychain service $G_SVC" >"$log"; return 1; }
+    fi
+    # token goes through the environment of the subshell below, not into argv
+    envs=(ANTHROPIC_BASE_URL="$base" ANTHROPIC_MODEL="$m" ANTHROPIC_DEFAULT_OPUS_MODEL="$m"
+          ANTHROPIC_DEFAULT_SONNET_MODEL="$m" ANTHROPIC_DEFAULT_HAIKU_MODEL="$m" CLAUDE_CODE_SUBAGENT_MODEL="$m")
+    unsets=(-u ANTHROPIC_API_KEY)
+    MODEL_LABEL="$DS_INST/$G_MODEL"
+  elif [ "$prov" = deepseek ]; then
+    local key; key="$(ork_secret DEEPSEEK_API_KEY orkestra-deepseek)"
+    [ -n "$key" ] || { echo "no DeepSeek key (Keychain service orkestra-deepseek)" >"$log"; return 1; }
+    local m="${ORK_DS_MODEL:-deepseek-flash}"
+    # [1m] = tell Claude Code the 1M context window (DeepSeek's documented setting)
+    apikey="$key"
+    envs=(ANTHROPIC_BASE_URL="$DS_BASE" ANTHROPIC_MODEL="$m[1m]"
+          ANTHROPIC_DEFAULT_OPUS_MODEL="$m[1m]" ANTHROPIC_DEFAULT_SONNET_MODEL="$m[1m]"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash)
+    MODEL_LABEL="$m"
+  else
+    proxy_start >"$log" 2>&1 || { cat "$log" >&2; px_release; return 1; }
+    [ -s "$PROXY_KEY" ] || { echo "deploy proxy: master key missing; run ork-ds proxy stop, then retry" >"$log"; px_release; return 1; }
+    apikey="$(cat "$PROXY_KEY")"
+    envs=(ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+          ANTHROPIC_MODEL="$DEPLOY_ALIAS" ANTHROPIC_DEFAULT_OPUS_MODEL="$DEPLOY_ALIAS"
+          ANTHROPIC_DEFAULT_SONNET_MODEL="$DEPLOY_ALIAS" ANTHROPIC_DEFAULT_HAIKU_MODEL="$DEPLOY_ALIAS"
+          CLAUDE_CODE_SUBAGENT_MODEL="$DEPLOY_ALIAS")
+    MODEL_LABEL="deploy/$DEPLOY_ALIAS"
+  fi
+  # --bare: no user hooks/plugins/memory, auth only via ANTHROPIC_API_KEY; no MCP servers.
+  # Sandbox: Bash writes only to worktree + git dir. Network: allowedDomains is set from ORK_DS_ALLOW_DOMAINS,
+  # but in bypass mode outbound HTTPS still works; secrets are what is blocked.
+  # Deny rules hold even under --dangerously-skip-permissions; they cover Read/Edit tools, sandbox covers Bash.
+  local settings
+  # Experimental, default OFF: no measurable input-token change on small tasks; may help log-heavy work.
+  # ORK_DS_SQZ=0|1: --bare skips ALL hooks, so sqz (tool-output compression hook) needs a non-bare
+  # run. Isolation instead comes from an empty CLAUDE_CONFIG_DIR (no user hooks/plugins/memory). 0 = same isolated
+  # mode without sqz (the fair A/B control). Unset = the normal --bare mode.
+  local sqzdir="" sqzbin="${ORK_SQZ_BIN:-$ORK_HOME/vendor/sqz-2.2.0/sqz}"
+  if [ -n "${ORK_DS_SQZ:-}" ]; then
+    sqzdir="${TMPDIR:-/tmp}/ork-ds-iso-$$"; mkdir -p "$sqzdir/claude" "$sqzdir/sqz"
+  fi
+  settings="$(python3 - "$wt" "$gitdir" "${ORK_DS_ALLOW_DOMAINS:-}" "${ORK_DS_SQZ:-}" "$sqzdir" "$sqzbin" <<'PY'
+import json, sys
+wt, gitdir, doms, sqz, sqzdir, sqzbin = sys.argv[1:7]
+secret = ["~/.ssh", "~/.codex", "~/.gemini", "~/.claude", "~/.config/orkestra", "~/.aws", "~/.docker",
+          "~/.netrc", "~/.npmrc", "~/.pypirc", "~/.gnupg", "~/.config/gh", "~/Library/Keychains"]
+deny = []
+for p in secret:
+    deny += [f"Read({p}/**)", f"Edit({p}/**)", f"Read({p})"]
+deny += ["Read(~/**/.env*)", "Edit(~/**/.env*)", "Bash(security *)", "Bash(*security find-*)"]
+cfg = {
+  "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+              "autoAllowBashIfSandboxed": True,
+              "filesystem": {"allowWrite": [wt, gitdir] + ([sqzdir] if sqzdir else []), "denyRead": secret},
+              "network": {"allowedDomains": [d.strip() for d in doms.split(",") if d.strip()]}},
+  "permissions": {"additionalDirectories": [gitdir], "deny": deny},
+}
+if sqz == "1":
+    cfg["hooks"] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": f"{sqzbin} hook claude"}]}]}
+print(json.dumps(cfg))
+PY
+)"
+  local bare=(--bare)
+  if [ -n "$sqzdir" ]; then
+    bare=(); envs+=(CLAUDE_CONFIG_DIR="$sqzdir/claude" SQZ_DB_PATH="$sqzdir/sqz/sessions.db" PATH="$(dirname "$sqzbin"):$PATH")
+  fi
+  args=(-p ${bare[@]+"${bare[@]}"} --strict-mcp-config --dangerously-skip-permissions --output-format json
+        --no-session-persistence --add-dir "$gitdir" --settings "$settings")
+  local to="${ORK_DS_TIMEOUT:-1800}" tbin=""
+  command -v timeout >/dev/null && tbin="timeout $to"; command -v gtimeout >/dev/null && tbin="gtimeout $to"
+  local crc=0
+  (cd "$wt" && { [ -z "$gtoken" ] || export ANTHROPIC_AUTH_TOKEN="$gtoken"; } && \
+      { [ -z "$apikey" ] || export ANTHROPIC_API_KEY="$apikey"; } && \
+      printf '%s' "$prompt" | env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT ${unsets[@]+"${unsets[@]}"} "${envs[@]}" \
+      $tbin claude "${args[@]}" >"$log" 2>&1) || crc=$?
+  px_release
+  # isolated config + sqz cache are per call: remove them
+  if [ -n "$sqzdir" ] && [ -d "$sqzdir" ]; then find "$sqzdir" -depth -delete 2>/dev/null || true; fi
+  return $crc
+}
+
+# writes the result text to <out>; prints "<input_tokens> <output_tokens> <ok|error>"
+parse_result() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+log, out = sys.argv[1], sys.argv[2]
+txt = open(log, errors="ignore").read()
+d = None
+for line in reversed(txt.strip().splitlines()):
+    try:
+        d = json.loads(line); break
+    except ValueError:
+        pass
+if isinstance(d, dict):
+    open(out, "w").write(str(d.get("result") or txt[-4000:]))
+    u = d.get("usage") or {}
+    hit, wr = u.get("cache_read_input_tokens", 0) or 0, u.get("cache_creation_input_tokens", 0) or 0
+    i = (u.get("input_tokens", 0) or 0) + hit + wr
+    # total input, output, status, cache hits, cache writes (hits are billed at the cache-hit rate, ork-usage)
+    print(i, u.get("output_tokens", 0), "error" if d.get("is_error") else "ok", hit, wr)
+else:
+    open(out, "w").write("\n".join(txt.splitlines()[-80:]))
+    print(0, 0, "error", 0, 0)
+PY
+}
+
+prov_tool() { if [ "$DS_GENERIC" = 1 ]; then echo "$G_TOOL"; elif [ "$1" = deploy ]; then echo deploy-code; else echo deepseek; fi; }
+
+touched() { [ -n "$(git -C "$1" status --porcelain)" ] || [ "$(git -C "$1" rev-parse HEAD)" != "$2" ]; }
+
+# ds_budget_guard <run> <run-dir> <dry> <now> <wt> : exit 7 when paid spend is over budget (ORK_DS_USER_OK bypasses).
+# Sets spent_run spent_day budget_run budget_day (globals, shown by --dry-run).
+ds_budget_guard() {
+  local run="$1" rd="$2" dry="$3" now_ts="$4" wt="${5:-}"
+  local ub over
+  # budgets come from the policy (paid_usd_per_run / paid_usd_per_day); ORK_DS_BUDGET_RUN / _DAY can only lower them
+  budget_run="$(ork_policy paid_usd_per_run ${wt:+"$wt"})" || exit 1
+  budget_day="$(ork_policy paid_usd_per_day ${wt:+"$wt"})" || exit 1
+  spent_run=0; spent_day=0
+  ub="$ORK_SELF_DIR/ork-usage"
+  [ -n "$run" ] && spent_run="$(python3 "$ub" --spent --run "$run")"
+  spent_day="$(python3 "$ub" --spent --days 1)"
+  over="$(python3 - "$spent_run" "$budget_run" "$spent_day" "$budget_day" <<'PY'
+import sys
+import math
+r, br, d, bd = map(float, sys.argv[1:])
+msgs = []
+# a non-finite spend (or budget) would make every comparison below false: refuse instead
+if not all(math.isfinite(x) for x in (r, br, d, bd)):
+    msgs.append("spend or budget is not a finite number (this run %s, last 24h %s, budgets %s / %s)" % (r, d, br, bd))
+elif r >= br: msgs.append(f"this run ${r:.2f} >= ${br:.2f}")
+if math.isfinite(d) and math.isfinite(bd) and d >= bd: msgs.append(f"last 24h ${d:.2f} >= ${bd:.2f}")
+print("; ".join(msgs))
+PY
+)"
+  if [ -n "$over" ]; then
+    if [ -n "${ORK_DS_USER_OK:-}" ]; then
+      [ "$dry" = 1 ] || printf '%s\tbudget\t%s\t%s\n' "$now_ts" "$ORK_DS_USER_OK" "$over" >> "$rd/ds_overrides.log"
+      echo "ds: budget passed with user approval: $ORK_DS_USER_OK ($over)" >&2
+    else
+      echo "REROUTE budget: paid API budget reached: $over (exit 7)." >&2
+      echo "  route to agy (ork-ui) or ask the user; more DeepSeek only with ORK_DS_USER_OK=\"<what they approved>\"." >&2
+      exit 7
+    fi
+  fi
+}
+
+cmd_run() {
+  local dry="${ORK_DS_DRY_RUN:-0}" a; local -a pos=()
+  for a in "$@"; do if [ "$a" = --dry-run ]; then dry=1; else pos+=("$a"); fi; done
+  set -- "${pos[@]:-}"
+  [ -d "${1:-}" ] && [ -f "${2:-}" ] && [ -n "${3:-}" ] || { sed -n '2,5p' "$0"; exit 1; }
+  local wt brief out log run head prompt
+  wt="$(cd "$1" && pwd)"; brief="$2"
+  mkdir -p "$(dirname "$3")"; out="$(cd "$(dirname "$3")" && pwd)/$(basename "$3")"
+  log="${out%.md}.log"; run="$(ork_run_from_path "$out")"
+  head="$(git -C "$wt" rev-parse HEAD)"
+  local rd now_ts model="${ORK_DS_MODEL:-deepseek-flash}"
+  rd="$(ork_run_dir "$out")"; mkdir -p "$rd"; now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "$DS_GENERIC" = 1 ]; then gen_load; gen_gate code "$wt" "$rd"
+  elif [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "ds: refused: this repo's .orkestra/config.md says 'deepseek: off' (route to Codex/agy/ork-builder)" | tee "$out" >&2
+    exit 6
+  else ds_third_party_gate "$(ds_builtin_tp)" "$wt" "$rd"
+  fi
+  ork_require_accept "$brief"
+  # autonomy: a writing dispatch needs the recorded approvals the policy asks for (exit 9)
+  # task id from the output name, like ork-run/ork-codex/ork-ui (t1.out.md -> t1)
+  local task; task="$(basename "${out%.out.md}")"; task="${task%.md}"
+  ork_dispatch_gate "$rd" "$task" "$wt"
+  # --- cost guards ---
+  if [ "$DS_GENERIC" = 1 ]; then model="$G_MODEL"; gen_expensive_guard "$rd" "$dry" "$now_ts" 1
+  elif [ "$model" = deepseek-v4-pro ]; then
+    if [ -z "${ORK_DS_JUSTIFY:-}" ]; then
+      echo "ds: REFUSED (exit 2): deepseek-v4-pro costs ~4x deepseek-flash. Default is deepseek-flash." >&2
+      echo "  To proceed: ORK_DS_JUSTIFY=\"<one-line reason, e.g. second attempt: what failed>\" ork-ds run ..." >&2
+      exit 2
+    fi
+    ORK_QUOTA_PRECHECK=1 ork_expensive_quota "$rd" "$wt"
+    ds_pick_log "$rd" "$dry" 1 "$(printf '%s\t%s\t%s' "$now_ts" "$model" "$ORK_DS_JUSTIFY")"
+  fi
+  ds_budget_guard "$run" "$rd" "$dry" "$now_ts" "$wt"
+  if [ "$dry" = 1 ]; then
+    echo "DRY RUN (no DeepSeek call, no state written): ds run model=$model tier=cheap pay-as-you-go provider=${ORK_DS_PROVIDER:-auto}"
+    echo "  spent (USD, upper bound): run $spent_run of $budget_run, last 24h $spent_day of $budget_day"
+    exit 0
+  fi
+  ork_writer_slot_acquire ds "$wt"   # max_parallel_writers (exit 7 REROUTE writers when full); released on exit
+  unset ORK_WRITER_SLOT_HELD         # the claude child must never inherit the marker
+  ds_reserve "$rd"
+  prompt="$(ork_brief_text "$brief")$ORK_FOOTER"
+  local -a provs
+  case "$([ "$DS_GENERIC" = 1 ] && echo generic || echo "${ORK_DS_PROVIDER:-auto}")" in
+    generic) provs=("$DS_INST");;
+    auto)
+      if [ "$model" = deepseek-v4-pro ]; then provs=(deepseek deploy)
+      elif grep -q '<!-- ork:fix -->' "$brief" 2>/dev/null || case "$(basename "$brief")" in fix*) true;; *) false;; esac; then
+        provs=(deepseek deploy); echo "ds: fix task -> DeepSeek API first (latency)" >&2
+      else provs=(deploy deepseek); fi;;
+    deploy-first) provs=(deploy deepseek);; deepseek-first) provs=(deepseek deploy);;
+    deepseek) provs=(deepseek);; deploy) provs=(deploy);;
+    *) die "unknown ORK_DS_PROVIDER";;
+  esac
+  local status=fail prov
+  MODEL_LABEL=none
+  for prov in "${provs[@]}"; do
+    local start; start=$(date +%s); MODEL_LABEL="$prov"
+    local rc=0; run_claude "$prov" "$wt" "$prompt" "$log" || rc=$?
+    local tin tout perr thit twr; read -r tin tout perr thit twr < <(parse_result "$log" "$out")
+    local st=ok; { [ $rc -ne 0 ] || [ "$perr" != ok ]; } && st=fail
+    printf '{"ts":"%s","tool":"%s","model":"%s","run":"%s","seconds":%s,"status":"%s","prompt_tokens":%s,"completion_tokens":%s,"cache_hit_tokens":%s,"cache_write_tokens":%s%s}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(prov_tool "$prov")" "$MODEL_LABEL" "$run" \
+      $(( $(date +%s) - start )) "$st" "${tin:-0}" "${tout:-0}" "${thit:-0}" "${twr:-0}" "$G_USAGE_EXTRA" >> "$ORK_CONF/usage.jsonl"
+    if [ "$st" = ok ]; then status=ok; break; fi
+    # fall back only if the failed attempt left the worktree untouched
+    if touched "$wt" "$head"; then echo "ds: $prov failed after editing the worktree; not retrying" >&2; break; fi
+    echo "ds: $prov failed, trying next provider" >&2
+  done
+  echo "ds: $status ($MODEL_LABEL) -> $out"; git -C "$wt" status --short | head -30
+  ork_task_result "$([ "$DS_GENERIC" = 1 ] && echo "$G_TOOL" || { [ "$MODEL_LABEL" = "${MODEL_LABEL#deploy/}" ] && echo deepseek || echo deploy-code; })" "$wt" "$head" "$brief" "$out" "$status"
+  [ "$status" = ok ]
+}
+
+# cmd_review <wt> <base> <out.md> [--full] [--dry-run] : read-only cross-family review (DeepSeek family), same contract
+# as ork-codex/ork-ui review (ork_review_prompt), incremental via <run-dir>/last_reviewed. DeepSeek API first
+# (the user waits on reviews). Files the model writes are discarded; a moved HEAD fails the review.
+cmd_review() {
+  local full=0 dry="${ORK_DS_DRY_RUN:-0}" a; local -a pos=()
+  for a in "$@"; do case "$a" in --full) full=1;; --dry-run) dry=1;; *) pos+=("$a");; esac; done
+  local wt="${pos[0]:-}" base="${pos[1]:-}" out="${pos[2]:-}"
+  [ -d "$wt" ] && [ -n "$base" ] && [ -n "$out" ] || { sed -n '2,14p' "$0"; exit 1; }
+  wt="$(cd "$wt" && pwd)"; mkdir -p "$(dirname "$out")"; out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
+  local log="${out%.md}.log" run rd now_ts; run="$(ork_run_from_path "$out")"; rd="$(ork_run_dir "$out")"; mkdir -p "$rd"
+  now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "$DS_GENERIC" = 1 ]; then gen_load; gen_gate review "$wt" "$rd"
+  elif [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "ds review: refused: 'deepseek: off' in config (use ork-ui review or ork-builder review mode)" >&2; exit 6
+  else ds_third_party_gate "$(ds_builtin_tp)" "$wt" "$rd"
+  fi
+  ork_review_range "$wt" "$base" "$rd" "$full"
+  if [ "$REV_KIND" = none ]; then echo "ds review: nothing new since last review (HEAD $REV_HEAD)"; exit 0; fi
+  [ "$DS_GENERIC" = 1 ] && gen_expensive_guard "$rd" "$dry" "$now_ts"
+  ds_budget_guard "$run" "$rd" "$dry" "$now_ts" "$wt"
+  if [ "$dry" = 1 ]; then
+    echo "DRY RUN (no call): ds review scope=$REV_KIND git diff $REV_RANGE ($REV_LINES lines) model=$([ "$DS_GENERIC" = 1 ] && echo "$G_MODEL" || echo "${ORK_DS_MODEL:-deepseek-flash}")"; exit 0
+  fi
+  [ -z "$(git -C "$wt" status --porcelain)" ] || die "worktree not clean: $wt (commit first; review needs a clean tree)"
+  local scope="Review the changes on the current branch against '$base': run git diff $REV_RANGE (read surrounding code where needed)."
+  [ "$REV_KIND" = incremental ] && scope="This is a RE-REVIEW. Everything up to commit $REV_FROM was already reviewed. Review ONLY: git diff $REV_RANGE (read surrounding code only where the new diff needs it)."
+  local prompt; prompt="$(ork_review_prompt "$scope" "$rd" "$REV_KIND")"
+  local status=fail prov start rc tin tout perr st
+  local -a rprovs=(deepseek deploy); [ "$DS_GENERIC" = 1 ] && rprovs=("$DS_INST")
+  for prov in "${rprovs[@]}"; do
+    start=$(date +%s); rc=0
+    run_claude "$prov" "$wt" "$prompt" "$log" || rc=$?
+    read -r tin tout perr thit twr < <(parse_result "$log" "$out")
+    st=ok; { [ $rc -ne 0 ] || [ "$perr" != ok ]; } && st=fail
+    printf '{"ts":"%s","tool":"%s","model":"%s","run":"%s","seconds":%s,"status":"%s","prompt_tokens":%s,"completion_tokens":%s,"cache_hit_tokens":%s,"cache_write_tokens":%s,"mode":"review"%s}\n' \
+      "$now_ts" "$(prov_tool "$prov")" "$MODEL_LABEL" "$run" \
+      $(( $(date +%s) - start )) "$st" "${tin:-0}" "${tout:-0}" "${thit:-0}" "${twr:-0}" "$G_USAGE_EXTRA" >> "$ORK_CONF/usage.jsonl"
+    [ "$st" = ok ] && { status=ok; break; }
+    git -C "$wt" checkout -q -- . 2>/dev/null; git -C "$wt" clean -fdq 2>/dev/null
+    echo "ds review: $prov failed, trying next provider" >&2
+  done
+  if [ "$(git -C "$wt" rev-parse HEAD)" != "$REV_HEAD" ]; then
+    status=fail; printf '\nORKESTRA: the reviewer moved HEAD (%s -> %s). Inspect before continuing.\n' "$REV_HEAD" "$(git -C "$wt" rev-parse HEAD)" >> "$out"
+  elif [ -n "$(git -C "$wt" status --porcelain)" ]; then
+    git -C "$wt" checkout -q -- . && git -C "$wt" clean -fdq
+    printf '\nORKESTRA: the reviewer wrote files during a read-only review; they were discarded.\n' >> "$out"
+  fi
+  [ "$status" = ok ] && ork_review_done "$rd" "$REV_HEAD" "$out"
+  echo "ds review: $status ($MODEL_LABEL) -> $out"
+  [ "$status" = ok ]
+}
+
+cmd_ping() {
+  local key code; key="$(ork_secret DEEPSEEK_API_KEY orkestra-deepseek)"
+  if [ -n "$key" ]; then
+    code="$(printf 'Authorization: Bearer %s\n' "$key" | curl -s -m 10 -o /dev/null -w '%{http_code}' -H @- https://api.deepseek.com/models)"
+    echo "deepseek api: HTTP $code"
+  else echo "deepseek api: no key (Keychain service orkestra-deepseek)"; fi
+  if proxy_up; then echo "deploy proxy: up on :$PORT"
+  elif command -v litellm >/dev/null; then echo "deploy proxy: down (starts on demand)"
+  else echo "deploy proxy: litellm not installed; Deploy coding fallback off (uv tool install 'litellm[proxy]')"; fi
+}
+
+# providers [--instrument X] : dry run, one line per provider attempt; never prints keys
+cmd_providers() {
+  while [ $# -gt 0 ]; do
+    case "$1" in --instrument) [ -n "${2:-}" ] || die "--instrument needs a name"; DS_INST="$2"; shift 2;; *) die "providers: unknown arg $1";; esac
+  done
+  ds_resolve_kind
+  local k
+  if [ "$DS_GENERIC" = 1 ]; then
+    gen_load
+    printf '%s\t%s\t%s\t%s\tkey:%s\n' "$DS_INST" "$DS_KIND" "$G_BASE" "$G_MODEL" "$(gen_key_state)"
+    return 0
+  fi
+  local m="${ORK_DS_MODEL:-deepseek-flash}" dk=missing dpk=missing
+  [ -n "$(ork_secret DEEPSEEK_API_KEY orkestra-deepseek)" ] && dk=present
+  [ -n "$(ork_secret DEPLOY_API_KEY orkestra-deploy)" ] && dpk=present
+  local -a provs
+  case "${ORK_DS_PROVIDER:-auto}" in
+    auto) if [ "$m" = deepseek-v4-pro ]; then provs=(deepseek deploy); else provs=(deploy deepseek); fi;;
+    deploy-first) provs=(deploy deepseek);; deepseek-first) provs=(deepseek deploy);;
+    deepseek) provs=(deepseek);; deploy) provs=(deploy);;
+    *) die "unknown ORK_DS_PROVIDER";;
+  esac
+  for k in "${provs[@]}"; do
+    if [ "$k" = deploy ]; then printf 'deploy\topenai-api\t%s\t%s\tkey:%s\n' "$DEPLOY_BASE" "$DEPLOY_ALIAS" "$dpk"
+    else printf 'deepseek\tanthropic-api\t%s\t%s\tkey:%s\n' "$DS_BASE" "$m" "$dk"; fi
+  done
+}
+
+case "${1:-}" in
+  providers) shift; cmd_providers "$@";;
+  run) shift; ds_resolve_kind; cmd_run "$@";;
+  review) shift; ds_resolve_kind; cmd_review "$@";;
+  proxy) case "${2:-status}" in start) proxy_start; px_release;; stop) proxy_stop;; *) proxy_up && echo up || echo down;; esac;;
+  ping) cmd_ping;;
+  *) sed -n '2,10p' "$0"; exit 1;;
+esac

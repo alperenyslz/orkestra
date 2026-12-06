@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""ork-approve: record a user's approval in <run-dir>/approvals.log (one TSV line per approval).
+
+  ork-approve <run-dir> <kind> <target> "<user's own words>"
+      Append `<iso-ts>\\t<kind>\\t<target>\\t<words>` and print the line. The words are required and
+      must be non-empty: an approval without the user's own words is not an approval.
+  ork-approve --check <run-dir> <kind> <target>
+      Exit 0 when that approval is recorded, 9 (NEEDS APPROVAL) when it is not.
+
+kinds: plan (target -), task (target task id), merge (target run id), push (target branch),
+override (target what). Exit 2 = bad usage (unknown kind, empty words, missing args).
+"""
+import datetime
+import os
+import sys
+
+KINDS = ("plan", "task", "merge", "push", "override")
+LOG = "approvals.log"
+USAGE = __doc__
+TARGET_PLACEHOLDER = "-"  # plan approvals have no target
+
+
+def die(msg, code=2):
+    sys.stderr.write("ork-approve: %s\n" % msg)
+    return code
+
+
+def log_path(run_dir):
+    return os.path.join(os.path.abspath(os.path.expanduser(run_dir)), LOG)
+
+
+def read_rows(run_dir):
+    """Every recorded approval as a 4-field row; lines that do not parse are skipped."""
+    try:
+        with open(log_path(run_dir)) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) == 4:
+            rows.append(parts)
+    return rows
+
+
+def recorded(run_dir, kind, target):
+    """True when an approval for (kind, target) is in the log."""
+    return any(row[1] == kind and row[2] == target for row in read_rows(run_dir))
+
+
+def cmd_check(run_dir, kind, target):
+    if recorded(run_dir, kind, target):
+        return 0
+    shown = target if target != TARGET_PLACEHOLDER else TARGET_PLACEHOLDER
+    sys.stderr.write(
+        'NEEDS APPROVAL: no recorded %s approval for %r in %s.\n'
+        '  ask the user, then record their own words:\n'
+        '    ork-approve %s %s %s "<what the user approved>"\n'
+        % (kind, shown, log_path(run_dir), run_dir, kind, shown))
+    return 9
+
+
+def cmd_add(run_dir, kind, target, words):
+    words = (words or "").strip()
+    if kind not in KINDS:
+        return die("unknown kind %r (expected one of %s)" % (kind, ", ".join(KINDS)))
+    if not words:
+        return die("the user's own words are required: an approval with no words is not an approval "
+                   "(ork-approve %s %s %s \"<what the user approved>\")" % (run_dir, kind, target))
+    if not target or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in target):
+        return die("target must be non-empty and free of tabs, newlines and control characters "
+                   "(it is one field of a TSV line in approvals.log)")
+    if any(ch in words for ch in ("\t", "\n", "\r")):
+        words = " ".join(words.split())
+    run_dir = os.path.abspath(os.path.expanduser(run_dir))
+    os.makedirs(run_dir, exist_ok=True)
+    line = "%s\t%s\t%s\t%s\n" % (datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                 kind, target, words)
+    with open(log_path(run_dir), "a") as fh:
+        fh.write(line)
+    sys.stdout.write(line)
+    return 0
+
+
+def main(argv):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0 if args else 2
+    if args[0] == "--check":
+        args.pop(0)
+        if len(args) != 3:
+            return die("usage: ork-approve --check <run-dir> <kind> <target>")
+        run_dir, kind, target = args
+        if kind not in KINDS:
+            return die("unknown kind %r (expected one of %s)" % (kind, ", ".join(KINDS)))
+        return cmd_check(run_dir, kind, target)
+    if len(args) != 4:
+        return die("usage: ork-approve <run-dir> <kind> <target> \"<user's own words>\"\n\n" + USAGE)
+    return cmd_add(*args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

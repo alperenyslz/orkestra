@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# ork-codex: run Codex CLI non-interactively inside a worktree. Cheap by default; see --help.
+usage() { cat <<'EOF'
+ork-codex: Codex CLI for orkestra (cheap by default, limits enforced here, not by the conductor)
+
+  ork-codex run    <worktree> <brief.md> <out.md> [--dry-run]          write code (workspace-write sandbox)
+  ork-codex review <worktree> <base-branch> <out.md> [--full] [--dry-run]
+                                                                       review (read-only); incremental after the first
+  ork-codex mark   <worktree> <run-dir|out.md>                         record HEAD as reviewed (after an agy/conductor review)
+  ork-codex models                                                     models + efforts this account has
+  ork-codex --help
+
+Model / effort (ROUTING.md "Model choice"):
+  ORK_CODEX_MODEL   default gpt-6.2-sol
+  ORK_CODEX_EFFORT  default medium. low|medium|high|xhigh|max ('ultra' refused, 'max' needs ORK_CODEX_USER_OK)
+  Expensive = model gpt-6.2-astra OR effort high/xhigh/max. Needs ORK_CODEX_JUSTIFY="<one-line reason>",
+  logged to <run-dir>/codex_justify.log. Without it: exit 2.
+  Only exception: the run's FIRST review (no earlier review) defaults to gpt-6.2-astra/high, logged automatically.
+
+Reviews (state in <run-dir> = the .orkestra/runs/<run> folder that holds <out.md>):
+  - First review covers `git diff <base>...HEAD`. After a successful review HEAD goes to <run-dir>/last_reviewed.
+  - Re-reviews cover only `git diff <last_reviewed>...HEAD` and default to gpt-6.2-sol/medium.
+    --full forces the whole diff vs <base>. Nothing new since last review: exit 0, no Codex call.
+  - Diff under ORK_SMALL_DIFF (default 150) changed lines: exit 7, never Codex. Use `ork-ui review` (agy) or
+    review it yourself (under ~30 lines), then `ork-codex mark`.
+  - Max 2 Codex reviews per run (<run-dir>/codex_reviews.log): exit 7 beyond.
+Run needs a runnable "## Acceptance check" command in the brief: exit 8 without (ORK_ACCEPT=0 = knowingly unchecked).
+Runs: max 4 `ork-codex run` calls per run (<run-dir>/codex_runs.log): exit 7 beyond (fix loops go to DeepSeek).
+
+Plan limits: before every run/review, `ork-usage --limits --check 80`. Any window above 80% used: exit 7.
+  Snapshot older than 2h (Codex use outside orkestra is not seen): the threshold drops to 65%.
+  ORK_CODEX_USER_OK="<what the user approved>" bypasses the 80% check, the run/review caps and the 'max' gate.
+  Set it only after the user approved that exact call in chat. Logged to <run-dir>/codex_overrides.log.
+
+Env: ORK_CODEX_TIMEOUT (seconds, default 1800), ORK_CODEX_DRY_RUN=1 (same as --dry-run: all checks, no Codex call,
+  no state written), ORK_SMALL_DIFF, ORK_CODEX_LIMIT_PCT (default 80).
+Exit: 0 ok / nothing to review, 1 failed or bad usage, 2 expensive pick without ORK_CODEX_JUSTIFY,
+  7 reroute away from Codex (limit, run/review cap, small diff; the message says where).
+EOF
+}
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+CODEX_CACHE="${CODEX_HOME:-$HOME/.codex}/models_cache.json"
+MAX_REVIEWS=2
+MAX_RUNS=4
+
+# codex_models [check <model> <effort>] : list visible models, or validate a pair (exit 1 + reason)
+codex_models() {
+  python3 - "$CODEX_CACHE" "$@" <<'PY'
+import json, sys
+path, args = sys.argv[1], sys.argv[2:]
+try:
+    ms = json.load(open(path))["models"]
+except Exception:
+    if args: sys.exit(0)  # no cache: let codex itself validate
+    sys.exit(f"no model cache at {path} (run codex once)")
+vis = [m for m in ms if m.get("visibility") == "list"]
+if not args:
+    for m in vis:
+        lv = ",".join(l["effort"] for l in m.get("supported_reasoning_levels", []) if l["effort"] != "ultra")
+        print(f"{m['slug']:<16} {lv:<28} {m.get('description','')}")
+    sys.exit(0)
+_, model, effort = args
+m = next((m for m in ms if m["slug"] == model), None)
+if not m:
+    sys.exit(f"unknown codex model '{model}'. available: " + ", ".join(x["slug"] for x in vis))
+levels = [l["effort"] for l in m.get("supported_reasoning_levels", [])]
+if effort == "ultra":
+    sys.exit("effort 'ultra' delegates to extra agents and burns plan limits; not allowed in orkestra")
+if effort not in levels:
+    sys.exit(f"model '{model}' does not support effort '{effort}'. supported: " + ", ".join(levels))
+PY
+}
+
+reroute() {  # reroute <message> : exit 7
+  echo "ork-codex: REROUTE (exit 7): $1" >&2
+  exit 7
+}
+
+pos=(); full=0; dry="${ORK_CODEX_DRY_RUN:-0}"
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0;;
+    --full) full=1;;
+    --dry-run) dry=1;;
+    -*) echo "ork-codex: unknown flag $a" >&2; usage >&2; exit 1;;
+    *) pos+=("$a");;
+  esac
+done
+mode="${pos[0]:-}"; wt="${pos[1]:-}"; arg="${pos[2]:-}"; out="${pos[3]:-}"
+[ "$mode" = models ] && { codex_models; exit; }
+
+if [ "$mode" = mark ]; then
+  [ -d "$wt" ] && [ -n "$arg" ] || { usage >&2; exit 1; }
+  case "$arg" in *.md) rd="$(ork_run_dir "$(cd "$(dirname "$arg")" 2>/dev/null && pwd)/$(basename "$arg")")";; *) rd="$arg";; esac
+  h="$(git -C "$wt" rev-parse HEAD)"; ork_mark_reviewed "$rd" "$h"
+  echo "marked reviewed: $h -> $rd/last_reviewed"; exit 0
+fi
+
+case "$mode" in run|review) ;; *) usage >&2; exit 1;; esac
+[ -d "$wt" ] && [ -n "$arg" ] && [ -n "$out" ] || { usage >&2; exit 1; }
+[ "$mode" = run ] && ork_require_accept "$arg"
+[ "$dry" = 1 ] || command -v codex >/dev/null || die "codex not found (npm i -g @openai/codex, then codex login)"
+wt="$(cd "$wt" && pwd)"
+mkdir -p "$(dirname "$out")"; out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
+log="${out%.md}.log"
+run="$(ork_run_from_path "$out")"
+rd="$(ork_run_dir "$out")"; mkdir -p "$rd"
+if [ "$mode" = run ]; then
+  task="$(basename "${out%.out.md}")"; task="${task%.md}"
+  autonomy="$(ork_policy autonomy "$wt")"
+  ORK_AUTONOMY="$autonomy" ork_dispatch_gate "$rd" "$task"
+fi
+LIMIT_PCT="$(ork_policy codex_limit_pct "$wt")"
+user_ok="${ORK_CODEX_USER_OK:-}"
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# --- what a review covers, small-diff routing, review cap ---
+first_review=0; reviews=0
+if [ "$mode" = review ]; then
+  base="$arg"
+  ork_review_range "$wt" "$base" "$rd" "$full"
+  if [ "$REV_KIND" = none ]; then
+    echo "ork-codex review: nothing new since last review (HEAD $REV_HEAD already reviewed); no Codex call"
+    exit 0
+  fi
+  echo "review scope: $REV_KIND, git diff $REV_RANGE, $REV_LINES changed lines" >&2
+  if [ "$REV_LINES" -lt "$ORK_SMALL_DIFF" ]; then
+    reroute "diff is $REV_LINES lines (< $ORK_SMALL_DIFF): not a Codex review.
+  run first: ork-gate $wt $base $rd   (skips review for <=30 verified lines, picks agy otherwise)
+  then:      ork-ui review $wt $base <out.md>   (agy, cheap model for small diffs; marks reviewed itself)"
+  fi
+  [ -f "$rd/codex_reviews.log" ] && reviews="$(grep -c . "$rd/codex_reviews.log" || true)"
+  if [ "$reviews" -ge "$MAX_REVIEWS" ]; then
+    if [ -n "$user_ok" ]; then
+      [ "$dry" = 1 ] || printf '%s\treview-cap\t%s\n' "$(now)" "$user_ok" >> "$rd/codex_overrides.log"
+      echo "review cap ($MAX_REVIEWS) passed with user approval: $user_ok" >&2
+    else
+      reroute "run already used $reviews of $MAX_REVIEWS Codex reviews ($rd/codex_reviews.log).
+  use: ork-ui review $wt $base <out.md>   (agy), or review it yourself; list open findings in the report.
+  More Codex reviews only if the user approves in chat (ORK_CODEX_USER_OK=\"<what they approved>\")."
+    fi
+  fi
+  [ "$reviews" -eq 0 ] && [ "$REV_KIND" = full ] && [ ! -f "$rd/last_reviewed" ] && first_review=1
+fi
+
+runs=0
+if [ "$mode" = run ]; then
+  [ -f "$rd/codex_runs.log" ] && runs="$(grep -c . "$rd/codex_runs.log" || true)"
+  if [ "$runs" -ge "$MAX_RUNS" ]; then
+    if [ -n "$user_ok" ]; then
+      [ "$dry" = 1 ] || printf '%s\trun-cap\t%s\n' "$(now)" "$user_ok" >> "$rd/codex_overrides.log"
+      echo "run cap ($MAX_RUNS) passed with user approval: $user_ok" >&2
+    else
+      reroute "run already used $runs of $MAX_RUNS Codex run calls ($rd/codex_runs.log).
+  move this task to DeepSeek (ork-ds) or agy (ork-ui); fix loops go to DeepSeek.
+  More Codex runs only if the user approves in chat (ORK_CODEX_USER_OK=\"<what they approved>\")."
+    fi
+  fi
+fi
+
+# --- model / effort: cheap default, expensive only with a logged reason ---
+if [ "$first_review" = 1 ]; then def_model=gpt-6.2-astra; def_effort=high
+else def_model=gpt-6.2-sol; def_effort=medium; fi
+model="${ORK_CODEX_MODEL:-$def_model}"; effort="${ORK_CODEX_EFFORT:-$def_effort}"
+expensive=0
+case "$model" in *astra*) expensive=1;; esac
+case "$effort" in high|xhigh|max) expensive=1;; esac
+if [ "$effort" = max ] && [ -z "$user_ok" ]; then
+  echo "ork-codex: effort 'max' needs the user's OK in chat: ORK_CODEX_USER_OK=\"<what they approved>\"" >&2; exit 2
+fi
+reason="${ORK_CODEX_JUSTIFY:-}"
+if [ "$expensive" = 1 ]; then
+  if [ -z "$reason" ] && [ "$first_review" = 1 ] && [ "$model/$effort" = "gpt-6.2-astra/high" ]; then
+    reason="first full review of the run (default)"
+  fi
+  if [ -z "$reason" ]; then
+    echo "ork-codex: REFUSED (exit 2): $model/$effort is an expensive pick (subscription limits)." >&2
+    echo "  default is gpt-6.2-sol/medium. 'Hard' = algorithms, perf, cross-cutting logic with an unclear solution;" >&2
+    echo "  foundational code with fully specified contracts is medium. To proceed anyway:" >&2
+    echo "  ORK_CODEX_JUSTIFY=\"<one-line reason>\" ork-codex $mode ...   (also tell the user before dispatch)" >&2
+    exit 2
+  fi
+fi
+
+# --- plan limits (enforced, not advisory) ---
+if ! lim="$(python3 "$ORK_SELF_DIR/ork-usage" --limits --check "$LIMIT_PCT" 2>&1)"; then
+  if [ -n "$user_ok" ]; then
+    [ "$dry" = 1 ] || printf '%s\tlimits\t%s\t%s\n' "$(now)" "$user_ok" "$lim" >> "$rd/codex_overrides.log"
+    echo "limit check overridden with user approval: $user_ok" >&2
+  else
+    reroute "$lim
+  Codex plan is over the limit threshold (${LIMIT_PCT}%, 65% if the snapshot is stale): move this task to DeepSeek (ork-ds) or agy (ork-ui), reviews to ork-ui review.
+  Codex only if the user approves in chat (ORK_CODEX_USER_OK=\"<what they approved>\")."
+  fi
+fi
+
+codex_models check "$model" "$effort" >&2 || exit 1
+tier=subscription-limited; [ "$expensive" = 1 ] && tier=expensive
+
+if [ "$expensive" = 1 ]; then
+  quota="$(ork_policy expensive_calls_per_run "$wt")"
+  ORK_QUOTA_PRECHECK=1 ORK_EXPENSIVE_PER_RUN="$quota" ork_expensive_quota "$rd" "$wt"
+fi
+# the writer slot comes after every refusal (quota/approval): a call that will be rejected never waits for one
+if [ "$mode" = run ] && [ "$dry" != 1 ]; then
+  writers="$(ork_policy max_parallel_writers "$wt")"
+  ORK_MAX_WRITERS="$writers" ork_writer_slot_acquire codex "$wt"
+fi
+if [ "$dry" = 1 ]; then
+  echo "DRY RUN (no Codex call, no state written): codex $mode model=$model effort=$effort tier=$tier"
+  [ "$expensive" = 1 ] && echo "  reason: $reason"
+  [ "$mode" = review ] && echo "  scope: $REV_KIND git diff $REV_RANGE ($REV_LINES lines); codex reviews so far: $reviews/$MAX_REVIEWS"
+  [ "$mode" = run ] && echo "  codex runs so far: $runs/$MAX_RUNS"
+  echo "  limits: $lim"
+  exit 0
+fi
+# reserve the expensive call only now (slot held): re-check the quota and log it atomically
+if [ "$expensive" = 1 ]; then
+  ork_expensive_reserve "$rd" "$wt" "$rd/codex_justify.log" "$(printf '%s\t%s\t%s/%s\t%s' "$(now)" "$mode" "$model" "$effort" "$reason")"
+fi
+
+if [ "$mode" = run ]; then
+  [ -f "$arg" ] || die "brief not found: $arg"
+  # Codex sandbox cannot write .git (index.lock); the conductor commits with ork-wt commit.
+  prompt="$(ork_brief_text "$arg")${ORK_FOOTER/Commit your work: git add -A \&\& git commit -m \"<short message>\". If the commit fails (sandbox), leave the changes uncommitted./Do NOT run git commit; leave changes uncommitted (the conductor commits).}"
+  sandbox=(--sandbox workspace-write)
+  printf '%s\t%s/%s\t%s\n' "$(now)" "$model" "$effort" "$out" >> "$rd/codex_runs.log"
+  # Let Codex write git metadata (worktree's git dir lives in the main repo's .git).
+  gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"
+  if ork_help_has --add-dir codex exec; then sandbox+=(--add-dir "$gitdir"); fi
+else
+  scope="Review the changes on the current branch against '$base'.
+Run: git diff $REV_RANGE  (and read surrounding code where needed)."
+  if [ "$REV_KIND" = incremental ]; then
+    scope="This is a RE-REVIEW. Everything up to commit $REV_FROM was already reviewed.
+Review ONLY the new changes: git diff $REV_RANGE  (read surrounding code only where the new diff needs it).
+Do not re-review older changes unless the new diff breaks them."
+  fi
+  prompt="$(ork_review_prompt "$scope" "$rd" "$REV_KIND")"
+  sandbox=(--sandbox read-only)
+  printf '%s\t%s\t%s/%s\t%s\n' "$(now)" "$REV_KIND $REV_RANGE ($REV_LINES lines)" "$model" "$effort" "$out" >> "$rd/codex_reviews.log"
+fi
+
+args=(exec -C "$wt" "${sandbox[@]}" --skip-git-repo-check)
+# JSON events go to the log; used to read Codex plan limits
+ork_help_has --json codex exec && args+=(--json)
+args+=(-m "$model" -c "model_reasoning_effort=\"$effort\"")
+has_o=0
+if ork_help_has --output-last-message codex exec; then args+=(--output-last-message "$out"); has_o=1; fi
+
+echo "codex $mode: $model/$effort ($tier)" >&2
+start=$(date +%s); status=ok; h0="$(git -C "$wt" rev-parse HEAD)"
+to="${ORK_CODEX_TIMEOUT:-1800}"
+tbin=""; command -v timeout >/dev/null && tbin="timeout $to"; command -v gtimeout >/dev/null && tbin="gtimeout $to"
+if ! printf '%s' "$prompt" | $tbin codex "${args[@]}" - >"$log" 2>&1; then status=fail; fi
+[ "$mode" != run ] || ork_writer_slot_release
+[ $has_o -eq 1 ] && [ -s "$out" ] || tail -n 80 "$log" > "$out"
+ork_log_usage codex "$model/$effort" "$run" $(( $(date +%s) - start )) "$status"
+python3 "$ORK_SELF_DIR/ork-usage" --capture-codex-limits "$log" 2>/dev/null || true
+[ "$mode" = review ] && [ "$status" = ok ] && ork_review_done "$rd" "$REV_HEAD" "$out"
+
+fk=codex; [ "$mode" = review ] && fk=codex-review
+echo "codex $mode: $status -> $out"
+[ "$mode" = run ] && { git -C "$wt" status --short | head -30; ork_task_result codex "$wt" "$h0" "$arg" "$out" "$status"; }
+python3 "$ORK_SELF_DIR/ork-usage" --limits 2>/dev/null || true
+[ "$status" = ok ]

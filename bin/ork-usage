@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""ork-usage [--run RUN] [--days N] [--limits [--check PCT]] : summarize instrument usage from ~/.config/orkestra/usage.jsonl
+
+--limits             last known Codex plan limits (windows whose reset time has passed count as 0%)
+--limits --check 80  same, and exit 7 if any window is above 80% used or a limit was hit (ork-codex calls this).
+                     Snapshot older than 2h (usage outside orkestra not seen): threshold drops by 15 points.
+--idle               one line "CODEX_IDLE <0..1> <why>": how much of the weekly Codex quota will go unused by its
+                     reset (quota-boss "use it or lose it"); ork-route sends DeepSeek rows to Codex when it is high.
+                     0 when the snapshot is older than ORK_IDLE_MAX_AGE_H (default 6h) or a short window is busy.
+--spent [--run RUN] [--days N]  print paid API spend (USD, upper bound) as a bare number (ork-ds budget check)
+"""
+import argparse, calendar, json, math, os, re, sys, time
+from collections import defaultdict
+from pathlib import Path
+
+f = Path(os.environ.get("ORK_CONF", Path.home() / ".config/orkestra")) / "usage.jsonl"
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument("--run")
+ap.add_argument("--days", type=int, default=0)
+ap.add_argument("--limits", action="store_true", help="show last known Codex plan limits only")
+ap.add_argument("--check", type=float, metavar="PCT", help="with --limits: exit 7 if any window is above PCT%% used")
+ap.add_argument("--idle", action="store_true", help="print CODEX_IDLE <0..1> (unused weekly Codex quota) and exit")
+ap.add_argument("--spent", action="store_true", help="print paid API spend in USD (with --run / --days) and exit")
+ap.add_argument("--record-fields", nargs=2, metavar=("INSTRUMENT", "MODEL"), help=argparse.SUPPRESS)
+ap.add_argument("--capture-codex-limits", metavar="LOG", help=argparse.SUPPRESS)
+a = ap.parse_args()
+LIM = f.parent / "codex_limits.json"
+
+
+def find_limits(o):
+    """Return the last dict under a 'rate_limits' key found in a JSON object."""
+    hit = None
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "rate_limits" and isinstance(v, dict):
+                hit = v
+            else:
+                hit = find_limits(v) or hit
+    elif isinstance(o, list):
+        for v in o:
+            hit = find_limits(v) or hit
+    return hit
+
+
+def scan(path):
+    last = None
+    for line in Path(path).read_text(errors="ignore").splitlines():
+        try:
+            last = find_limits(json.loads(line)) or last
+        except ValueError:
+            pass
+    return last
+
+
+if a.capture_codex_limits:
+    # `codex exec --json` has no rate limits; Codex's own session file (~/.codex/sessions/**/rollout-*<thread>.jsonl) does.
+    logtxt = Path(a.capture_codex_limits).read_text(errors="ignore")
+    m = re.search(r'"thread_id":"([0-9a-f-]+)"', logtxt)
+    sess = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    files = []
+    if sess.exists():
+        if m:
+            files = sorted(sess.rglob(f"*{m.group(1)}*.jsonl"))
+        if not files:
+            files = sorted(sess.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)[-1:]
+    last = None
+    for fp in files:
+        last = scan(fp) or last
+    last = last or scan(a.capture_codex_limits)
+    if last:
+        LIM.write_text(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rate_limits": last}))
+    raise SystemExit
+
+
+def show_limits(check=None):
+    """Print last known Codex limits. With check=PCT return 7 if any live window is above PCT% (or a limit was hit)."""
+    if not LIM.exists():
+        print("codex limits: unknown (no codex run with --json yet)")
+        return 0
+    d = json.loads(LIM.read_text())
+    rl = d.get("rate_limits") or {}
+    parts, over, nowt = [], [], time.time()
+    stale_h = 0.0
+    try:
+        stale_h = (nowt - calendar.timegm(time.strptime(d["ts"], "%Y-%m-%dT%H:%M:%SZ"))) / 3600
+    except (KeyError, ValueError):
+        pass
+    if check is not None and stale_h > 2:
+        check = max(0.0, check - 15)
+    for name, v in rl.items():
+        if isinstance(v, dict) and "used_percent" in v:
+            win = v.get("window_minutes")
+            if isinstance(win, int) and win >= 1440:
+                win = f"{win // 1440}d"
+            elif isinstance(win, int) and win >= 60:
+                win = f"{win // 60}h"
+            else:
+                win = f"{win}m" if win else "?"
+            pct, reset = float(v["used_percent"]), v.get("resets_at")
+            if isinstance(reset, (int, float)) and reset < nowt:
+                parts.append(f"{name} {pct:.0f}% used ({win} window, reset since -> 0%)")
+                continue
+            when = f", resets {time.strftime('%H:%M', time.localtime(reset))}" if isinstance(reset, (int, float)) else ""
+            parts.append(f"{name} {pct:.0f}% used ({win} window{when})")
+            if check is not None and pct > check:
+                over.append(f"{name} {pct:.0f}% > {check:.0f}% ({win} window{when})")
+    age = f" ({stale_h:.0f}h old, STALE: Codex use outside orkestra not seen)" if stale_h > 2 else ""
+    print("codex limits:", "; ".join(parts) or json.dumps(rl), "| as of", d.get("ts", "?") + age)
+    if check is not None and rl.get("rate_limit_reached_type"):
+        over.append(f"limit reached: {rl['rate_limit_reached_type']}")
+    if over:
+        print("OVER LIMIT:", "; ".join(over))
+        return 7
+    return 0
+
+
+def codex_idle():
+    """quota-boss idle discount, simplified. Longest window with a reset time: linear projection of usage to the reset,
+    waste = unused share at reset x (elapsed share)^2 (only counts near the reset), damped by the busiest shorter window.
+    Returns (idle 0..1, why)."""
+    if not LIM.exists():
+        return 0.0, "no codex limits snapshot"
+    d = json.loads(LIM.read_text())
+    try:
+        age_h = (time.time() - calendar.timegm(time.strptime(d["ts"], "%Y-%m-%dT%H:%M:%SZ"))) / 3600
+    except (KeyError, ValueError):
+        return 0.0, "snapshot without time"
+    max_age = float(os.environ.get("ORK_IDLE_MAX_AGE_H", "6"))
+    if age_h > max_age:
+        return 0.0, f"snapshot {age_h:.0f}h old (> {max_age:.0f}h): Codex use outside orkestra not seen"
+    rl, nowt = d.get("rate_limits") or {}, time.time()
+    if rl.get("rate_limit_reached_type"):
+        return 0.0, "limit reached"
+    wins = []
+    for v in rl.values():
+        if isinstance(v, dict) and "used_percent" in v and isinstance(v.get("window_minutes"), int):
+            W, reset, u = v["window_minutes"] * 60, v.get("resets_at"), float(v["used_percent"])
+            if isinstance(reset, (int, float)) and reset < nowt:
+                u = 0.0
+            wins.append((W, reset, u))
+    if not wins:
+        return 0.0, "no windows"
+    wins.sort()
+    W, reset, u = wins[-1]
+    if not isinstance(reset, (int, float)) or reset < nowt:
+        return 0.0, "longest window has no live reset time"
+    L = min(max(reset - nowt, 0), W)
+    e = min(max(1 - L / W, 0.02), 1.0)
+    proj = min(u / e, 200.0)
+    waste = min(max((100 - proj) / 100, 0), 1) * e * e
+    short_p = max([min(su / 100, 1.0) for _, _, su in wins[:-1]] or [0.0])
+    idle = 0.8 * waste * (1 - short_p) ** 2
+    return idle, f"week {u:.0f}% used, {L / 86400:.1f}d to reset, projected {proj:.0f}%, short window {short_p * 100:.0f}%"
+
+
+# USD per 1M tokens: (input cache miss, output, input cache hit or None = billed as a miss).
+# DeepSeek: api-docs.deepseek.com/quick_start/pricing, read 2026-11-28, PEAK rates (off-peak = half, applied by time
+# below). A cache hit costs 1/50 (flash) to 1/30 (pro) of a miss. Deploy/GLM: no published cache-hit price, so hits
+# are billed as misses there (upper bound).
+PRICE = {"deepseek-flash": (0.30, 1.20, 0.006), "deepseek-v4-pro": (1.32, 3.96, 0.044),
+         "deepseek-ai/deepseek-v4.1-flash-1017": (0.10, 0.35, None), "zai-org/glm-5.3-flash": (0.05, 0.17, None),
+         "deploy/deploy-deepseek-v4.1-flash": (0.10, 0.35, None)}
+DS_DIRECT = {"deepseek-flash", "deepseek-v4-pro"}  # billed by DeepSeek itself: peak/off-peak applies
+
+
+def ds_peak(ts):
+    """DeepSeek peak hours: 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri (Chinese holidays ignored: counted as peak)."""
+    try:
+        t = time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return True
+    return t.tm_wday < 5 and (1 <= t.tm_hour < 4 or 6 <= t.tm_hour < 10)
+
+
+def _usd(r, miss_p, out_p, hit_p):
+    pt, hit = r.get("prompt_tokens", 0) or 0, min(r.get("cache_hit_tokens", 0) or 0, r.get("prompt_tokens", 0) or 0)
+    ct = r.get("completion_tokens", 0) or 0
+    if hit_p is None:
+        return (pt * miss_p + ct * out_p) / 1e6
+    return ((pt - hit) * miss_p + hit * hit_p + ct * out_p) / 1e6
+
+
+def call_cost(r):
+    """USD for one usage record; cache hits at the hit rate, DeepSeek off-peak at half. Old records (no
+    cache_hit_tokens) price every input token as a miss, as before."""
+    pr = PRICE.get(r.get("model"))
+    if not pr:
+        return 0.0
+    miss_p, out_p, hit_p = pr
+    usd = _usd(r, miss_p, out_p, hit_p) * 1e6
+    if r.get("model") in DS_DIRECT and not ds_peak(r.get("ts")):
+        usd /= 2
+    return usd / 1e6
+
+
+# Registry API instruments (openai-api / anthropic-api / claude-code-proxy) are paid unless tier = "free".
+# Price: the instrument's `price = { input = USD/M, output = USD/M, cache_hit = USD/M (optional) }`. No price:
+# a conservative default (ORK_UNKNOWN_PRICE="in,out", default 15,75 USD per 1M tokens) so the budget guard
+# never reads an unpriced paid provider as free; a warning on stderr says so.
+UNKNOWN_PRICE_DEFAULT = (15.0, 75.0)
+_REG_PAID = None
+
+
+def _rate(v):
+    """float(v) when it is a finite, non-negative number (not a bool), else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+def _unknown_price():
+    """ORK_UNKNOWN_PRICE="in,out" when both are finite and >= 0 (nan/inf/negative: ignored), else the default."""
+    try:
+        i, o = os.environ["ORK_UNKNOWN_PRICE"].split(",")
+        i, o = float(i), float(o)
+    except (KeyError, ValueError):
+        return UNKNOWN_PRICE_DEFAULT
+    return (i, o) if _rate(i) is not None and _rate(o) is not None else UNKNOWN_PRICE_DEFAULT
+
+
+def _registry_paid():
+    """{tool id: instrument} of paid registry API instruments (empty when the registry cannot load)."""
+    global _REG_PAID
+    if _REG_PAID is None:
+        _REG_PAID = {}
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import _ork_registry
+            for inst in _ork_registry.load()["instruments"].values():
+                if inst.get("kind") in ("openai-api", "anthropic-api", "claude-code-proxy") and inst.get("tier") != "free":
+                    for t in inst.get("tools", []):
+                        _REG_PAID.setdefault(t, inst)
+        except Exception:
+            pass
+    return _REG_PAID
+
+
+_WARNED = set()
+
+
+def _inst_price(inst):
+    """(input, output, cache_hit or None) of a registry instrument, or None when it has no valid price."""
+    price = inst.get("price")
+    if isinstance(price, dict) and _rate(price.get("input")) is not None and _rate(price.get("output")) is not None:
+        hit = _rate(price.get("cache_hit"))
+        return float(price["input"]), float(price["output"]), hit
+    return None
+
+
+def _warn_unpriced(inst):
+    if inst["name"] not in _WARNED:
+        _WARNED.add(inst["name"])
+        print("ork-usage: no price for paid instrument '%s' (set price = { input = .., output = .. } USD/M); "
+              "counting it at a conservative default" % inst["name"], file=sys.stderr)
+
+
+def registry_cost(r):
+    """USD for a LEGACY record (written before records carried their own billing identity) of a paid registry
+    instrument, priced with today's registry; None when the record is not one."""
+    inst = _registry_paid().get(r.get("tool"))
+    if inst is None:
+        return None
+    p = _inst_price(inst)
+    if p:
+        return _usd(r, *p)
+    _warn_unpriced(inst)
+    i, o = _unknown_price()
+    return _usd(r, i, o, None)
+
+
+def record_fields(name, model):
+    """JSON fragment (leading comma, or "") that ork-ds appends to a usage record at write time: instrument name,
+    billing model, paid flag and the price in force. Later registry edits (renames, new prices, shared tool aliases)
+    then cannot change what an old call cost."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _ork_registry
+        inst = _ork_registry.load()["instruments"][name]
+    except Exception:
+        return ""
+    paid = inst.get("kind") in ("openai-api", "anthropic-api", "claude-code-proxy") and inst.get("tier") != "free"
+    d = {"instrument": name, "billing_model": model, "paid": paid}
+    if paid:
+        p = _inst_price(inst)
+        if p is None:
+            _warn_unpriced(inst)
+            p = _unknown_price() + (None,)
+        d["price"] = {"input": p[0], "output": p[1]}
+        if p[2] is not None:
+            d["price"]["cache_hit"] = p[2]
+    return "," + json.dumps(d, separators=(",", ":"))[1:-1]
+
+
+def stored_cost(r):
+    """USD for a record that carries its own billing identity (paid + price), or None for legacy records."""
+    if r.get("paid") is not True:
+        return None if "paid" not in r else 0.0
+    price = r.get("price") if isinstance(r.get("price"), dict) else {}
+    i, o = _rate(price.get("input")), _rate(price.get("output"))
+    if i is None or o is None:
+        i, o = _unknown_price()
+    return _usd(r, i, o, _rate(price.get("cache_hit")))
+
+
+def paid_cost(run=None, cut=""):
+    """Paid API spend per tool (USD, upper bound) from usage.jsonl, filtered by run id and/or ts >= cut."""
+    cost = defaultdict(float)
+    legacy = 0
+    if not f.exists():
+        return cost
+    for line in f.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if (run and r.get("run") != run) or (cut and r.get("ts", "") < cut):
+            continue
+        # a record written since it carried its own billing identity is priced from those stored fields FIRST:
+        # later registry edits, shared tool aliases or a built-in PRICE entry under the same tool/model cannot
+        # change what the call actually cost.
+        c = stored_cost(r)
+        if c is not None:
+            if c:
+                cost[r.get("instrument") or r.get("tool")] += c
+            continue
+        if r.get("model") in PRICE and r.get("tool") in ("deepseek", "deploy", "deploy-code"):
+            cost[r["tool"]] += call_cost(r)
+            continue
+        c = registry_cost(r)
+        if c is not None:
+            legacy += 1
+            cost[r["tool"]] += c
+    if legacy:
+        print("ork-usage: %d legacy paid record(s) (no stored instrument/price) priced with today's registry, "
+              "by tool alias" % legacy, file=sys.stderr)
+    return cost
+
+
+def show_accounts():
+    """One line per instrument that has accounts: calls in the last 5h and cooling state (ork-ui accounts)."""
+    import subprocess
+    kit = Path(__file__).resolve().parent
+    insts = ["agy"]
+    try:
+        sys.path.insert(0, str(kit))
+        import _ork_registry
+        reg = _ork_registry.load()
+        insts = [n for n, i in reg["instruments"].items() if n == "agy" or i.get("accounts")]
+        base = Path(os.environ.get("ORK_CONF") or os.path.expanduser("~/.config/orkestra")) / "accounts"
+        insts += [d.name for d in sorted(base.iterdir()) if d.is_dir() and d.name not in insts] if base.is_dir() else []
+    except Exception:
+        pass
+    for inst in insts:
+        try:
+            out = subprocess.run([sys.executable, str(kit / "_ork_accounts.py"), inst, "list"],
+                                 capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            continue
+        parts = []
+        for line in out.splitlines():
+            c = line.split("\t")
+            if len(c) == 5:
+                parts.append(f"{c[0]} {c[3]} calls/5h" + (f", busy {c[2]}" if c[2] != "0" else "") + (f", cooling {c[4]}m" if c[4] != "0" else ""))
+        if len(parts) > 1 or (parts and inst in ("agy",)):
+            print(f"{inst} accounts:", "; ".join(parts))
+
+if a.limits:
+    rc = show_limits(a.check)
+    if a.check is None:
+        show_accounts()
+    raise SystemExit(rc)
+if a.idle:
+    i, why = codex_idle()
+    print(f"CODEX_IDLE {i:.2f} {why}")
+    raise SystemExit(0)
+if a.record_fields:
+    print(record_fields(*a.record_fields))
+    raise SystemExit
+if a.spent:
+    c = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - a.days * 86400)) if a.days else ""
+    print(f"{sum(paid_cost(a.run, c).values()):.4f}")
+    raise SystemExit
+if not f.exists() and not (a.limits or a.capture_codex_limits):
+    print("no usage yet"); raise SystemExit
+cut = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - a.days * 86400)) if a.days else ""
+agg = defaultdict(lambda: {"calls": 0, "ok": 0, "fail": 0, "seconds": 0, "tokens": 0, "in": 0, "hit": 0, "hitrec": 0})
+for line in f.read_text().splitlines():
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    if a.run and r.get("run") != a.run:
+        continue
+    if cut and r.get("ts", "") < cut:
+        continue
+    k = (r.get("tool"), r.get("model"))
+    s = agg[k]
+    s["calls"] += 1
+    s["ok" if r.get("status") in ("ok", "handoff") else "fail"] += 1
+    s["seconds"] += r.get("seconds", 0)
+    s["tokens"] += r.get("prompt_tokens", 0) + r.get("completion_tokens", 0)
+    if "cache_hit_tokens" in r:  # only records that measure hits count toward the hit rate
+        s["in"] += r.get("prompt_tokens", 0) or 0; s["hit"] += r.get("cache_hit_tokens", 0) or 0; s["hitrec"] += 1
+if not agg:
+    print("no matching usage"); raise SystemExit
+print(f"{'tool':<12}{'model':<44}{'calls':>6}{'ok':>5}{'fail':>5}{'sec':>7}{'tokens':>9}{'cache':>7}")
+for (tool, model), s in sorted(agg.items()):
+    hr = f"{100 * s['hit'] / s['in']:.0f}%" if s["in"] else "-"
+    print(f"{tool:<12}{(model or '')[:43]:<44}{s['calls']:>6}{s['ok']:>5}{s['fail']:>5}{s['seconds']:>7}{s['tokens']:>9}{hr:>7}")
+show_limits()
+cost = paid_cost(a.run, cut)
+if cost:
+    print("paid API est. (cache hits at hit rate, DeepSeek off-peak at half; older records without cache data: upper bound):", "; ".join(f"{k} ${v:.4f}" for k, v in sorted(cost.items())))
+print("cost: openrouter = $0 (free only); deepseek/deploy = pay-as-you-go (above); codex = ChatGPT plan; agy = Google plan; claude = Claude plan")

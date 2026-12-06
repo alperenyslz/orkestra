@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""ork-or: cheap text helper for small, low-risk tasks.
+Primary provider: Deploy.com (paid, very cheap: GLM-5.3-Flash for text, DeepSeek-V4.1-Flash for code).
+Fallback: OpenRouter FREE models only.
+
+  ork-or gen --task <kind> --in <file|-> --out <file> [--provider auto|deploy|openrouter] [--model ID] [--run RUN]
+  ork-or models [--task <kind>]      list free OpenRouter models in preference order
+  ork-or key                         show key status / limits (Deploy + OpenRouter)
+
+auto = Deploy if its key exists (env DEPLOY_API_KEY or Keychain service orkestra-deploy), then OpenRouter free.
+
+kinds: summarize, boilerplate, tests, docs, commit-msg, generic, digest (failed-task log), report (run report)
+A reply cut at max_tokens (finish_reason=length) is never accepted: same model once more with 2x tokens
+(cap ORK_OR_MAX_TOKENS_CAP, 32000), then the next model.
+On OpenRouter only models whose id ends in ':free' AND whose price is 0 are ever called.
+Inputs that look like secrets are refused for every provider (third-party endpoints).
+"""
+import argparse, json, os, re, subprocess, sys, time, urllib.request, urllib.error
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _ork_secrets  # noqa: E402  (env -> Keychain -> secret-tool -> $ORK_CONF/secrets; never prints values)
+
+CONF = Path(os.environ.get("ORK_CONF", Path.home() / ".config/orkestra"))
+CONF.mkdir(parents=True, exist_ok=True)
+API = "https://openrouter.ai/api/v1"
+CACHE = CONF / "free_models.json"
+DEPLOY_API = os.environ.get("ORK_DEPLOY_BASE", "https://api-cdn.deploy.com/api/v1")
+DEPLOY_MODELS = {  # override: ORK_DEPLOY_MODEL_CODE / ORK_DEPLOY_MODEL_TEXT
+    "code": os.environ.get("ORK_DEPLOY_MODEL_CODE", "deepseek-ai/deepseek-v4.1-flash-1017"),
+    "text": os.environ.get("ORK_DEPLOY_MODEL_TEXT", "zai-org/glm-5.3-flash"),
+}
+
+PREFS = {  # substrings, in order of preference (override: ORK_OR_PREFS_CODE / ORK_OR_PREFS_TEXT, comma-separated)
+    "code": ["nemotron-3-ultra", "north-mini-code", "gemma-4-31b", "nemotron-3.5-super", "gemma-4-26b",
+             "qwen3-coder", "deepseek", "kimi", "gpt-oss", "devstral", "glm", "qwen", "llama"],
+    "text": ["nemotron-3-ultra", "gemma-4-31b", "nemotron-3.5-super", "ernie-5.5", "gemma-4-26b",
+             "nemotron-3.5-lightning", "deepseek", "gemini", "gpt-oss", "kimi", "qwen", "glm", "llama", "mistral"],
+}
+for _k in ("code", "text"):
+    _v = os.environ.get("ORK_OR_PREFS_" + _k.upper())
+    if _v:
+        PREFS[_k] = [x.strip() for x in _v.split(",") if x.strip()]
+# Never auto-pick these (too small or unknown quality); still usable with --model.
+DENY = ["1.7b", "lfm-", "particle-1", "flint-", "inkling", "ling-", "dots-"]
+TASK_KIND = {"boilerplate": "code", "tests": "code", "summarize": "text", "docs": "text",
+             "commit-msg": "text", "generic": "text", "digest": "text", "report": "text"}
+SYSTEM = {
+    "summarize": "Summarize the input for a senior engineer. Bullet points, keep every number, name, path and error verbatim. No filler.",
+    "boilerplate": "Write the requested code exactly as specified. Output only the file contents in one fenced code block per file, preceded by the file path on its own line. No explanations.",
+    "tests": "Write unit tests for the given code/spec. Cover happy path, edge cases, errors. Output only code in fenced blocks, file path on the line before each block.",
+    "docs": "Write clear, concise technical documentation in Markdown for the given input. No marketing tone.",
+    "commit-msg": "Write one Conventional Commits message for this diff: a subject line under 72 chars, blank line, short body bullets. Output only the message.",
+    "generic": "Follow the instructions precisely. Be concise.",
+    "digest": "The input is the tail of a coding agent's log (and maybe its acceptance-check output) for a task that did NOT pass. "
+              "Write at most 12 lines for the lead engineer: what the agent tried, the exact error(s) verbatim, files involved, "
+              "the most likely cause, what is left to do. Keep paths, commands, test names and error text verbatim. No filler.",
+    "report": "Write a run report from the FACTS in the input only; never invent results, numbers or names. Language: "
+              + os.environ.get("ORK_REPORT_LANG", "Turkish") + ". Sections: Yapilan (what was built, branch, how to try it), "
+              "Testler, Kim ne yapti ve kullanim (instruments, models, calls, spend, every expensive call with its reason, "
+              "every override), Review (final verdict, open blocking items), Acik riskler. Compact bullets, keep paths, "
+              "commands, numbers verbatim. If a fact is missing write 'bilinmiyor'.",
+}
+SECRET_PATTERNS = [
+    r"sk-[A-Za-z0-9_\-]{20,}", r"sk-or-v1-[A-Za-z0-9]{20,}", r"AKIA[0-9A-Z]{16}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"ghp_[A-Za-z0-9]{30,}", r"github_pat_[A-Za-z0-9_]{30,}", r"xox[baprs]-[A-Za-z0-9\-]{10,}", r"AIza[0-9A-Za-z_\-]{35}",
+    r"(?im)^\s*[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*['\"]?[^\s'\"]{8,}",
+]
+
+
+KNOWN_KEYS = []  # validated credentials seen so far; used only to redact error text, never printed
+
+
+def clean_key(key, what):
+    """Strip surrounding whitespace (secret stores add a trailing CR/LF); refuse anything with control, space or
+    non-ASCII characters. The error names only `what`, never the value."""
+    if key is None:
+        return None
+    key = key.strip()
+    if not key:
+        return None
+    if not key.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
+        sys.exit("ork-or: %s credential is malformed (control, space or non-ASCII characters); fix the stored key" % what)
+    if key not in KNOWN_KEYS:
+        KNOWN_KEYS.append(key)
+    return key
+
+
+def safe_err(e):
+    """Error text for logs/stderr: no header/credential values (known keys are redacted, ValueError text dropped)."""
+    if isinstance(e, ValueError):
+        return type(e).__name__ + " (details withheld)"
+    msg = str(e)
+    for k in KNOWN_KEYS:
+        for form in (k, json.dumps(k)[1:-1], repr(k)[1:-1], json.dumps(k, ensure_ascii=False)[1:-1]):
+            if form:
+                msg = msg.replace(form, "***")
+    return msg
+
+
+def load_key():
+    key = os.environ.get("OPENROUTER_API_KEY")
+    envf = CONF / "env"
+    if not key and envf.exists():
+        for line in envf.read_text().splitlines():
+            m = re.match(r"\s*(?:export\s+)?OPENROUTER_API_KEY=['\"]?([^'\"\s]+)", line)
+            if m:
+                key = m.group(1)
+    if not key:
+        try:
+            key = _ork_secrets.get("orkestra-openrouter")[0]
+        except _ork_secrets.SecretError:
+            key = None
+    key = clean_key(key, "OpenRouter")
+    if not key:
+        sys.exit("ork-or: OPENROUTER_API_KEY missing (env, Keychain/secret-tool service orkestra-openrouter, "
+                 "$ORK_CONF/secrets, or ~/.config/orkestra/env)")
+    return key
+
+
+def load_deploy_key():
+    key = os.environ.get("DEPLOY_API_KEY")
+    if not key:
+        try:
+            key = _ork_secrets.get("orkestra-deploy")[0]
+        except _ork_secrets.SecretError:
+            key = None
+    return clean_key(key, "Deploy")
+
+
+def http(method, path, key=None, body=None, timeout=180, base=API):
+    req = urllib.request.Request(base + path, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("HTTP-Referer", "https://localhost/orkestra")
+    req.add_header("X-Title", "orkestra")
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    data = json.dumps(body).encode() if body is not None else None
+    with urllib.request.urlopen(req, data=data, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def is_free(m):
+    p = m.get("pricing") or {}
+    try:
+        zero = all(float(p.get(k, "0") or 0) == 0 for k in ("prompt", "completion", "request"))
+    except ValueError:
+        zero = False
+    return m.get("id", "").endswith(":free") and zero
+
+
+def free_models(kind):
+    data = None
+    if CACHE.exists() and time.time() - CACHE.stat().st_mtime < 86400:
+        data = json.loads(CACHE.read_text())
+    else:
+        try:
+            data = [m for m in http("GET", "/models")["data"] if is_free(m)]
+            CACHE.write_text(json.dumps(data))
+        except Exception as e:
+            if CACHE.exists():
+                data = json.loads(CACHE.read_text())
+            else:
+                sys.exit(f"ork-or: cannot list models: {safe_err(e)}")
+    prefs = PREFS[kind]
+
+    def rank(m):
+        mid = m["id"].lower()
+        idx = next((i for i, p in enumerate(prefs) if p in mid), len(prefs))
+        return (idx, -(m.get("context_length") or 0))
+    data = [m for m in data if not any(d in m["id"].lower() for d in DENY)]
+    return [m["id"] for m in sorted(data, key=rank)]
+
+
+def log_usage(model, run, secs, status, usage, tool="openrouter"):
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tool": tool, "model": model,
+           "run": run or "", "seconds": round(secs), "status": status,
+           "prompt_tokens": (usage or {}).get("prompt_tokens", 0),
+           "completion_tokens": (usage or {}).get("completion_tokens", 0),
+           # DeepSeek-style OpenAI usage reports cache hits as prompt_cache_hit_tokens (others: prompt_tokens_details)
+           "cache_hit_tokens": (usage or {}).get("prompt_cache_hit_tokens")
+                               or ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0}
+    with open(CONF / "usage.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def run_from_path(p):
+    if os.environ.get("ORK_RUN"):
+        return os.environ["ORK_RUN"]
+    m = re.search(r"\.orkestra/runs/([^/]+)/", str(Path(p).resolve()))
+    return m.group(1) if m else ""
+
+
+def call_chat(base, key, model, task, text, max_tokens):
+    resp = http("POST", "/chat/completions", key, {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM.get(task, SYSTEM["generic"])},
+                     {"role": "user", "content": text}],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    }, base=base)
+    if resp.get("error"):
+        err = resp["error"]
+        code = err.get("code") if isinstance(err, dict) else None  # upstream text is never echoed, only a short code
+        code = str(code)[:40] if isinstance(code, (int, str)) and re.fullmatch(r"[\w.-]{1,40}", str(code)) else "?"
+        raise RuntimeError(f"upstream error (code {code}; message withheld)")
+    choice = (resp.get("choices") or [{}])[0]
+    content = choice.get("message", {}).get("content") or ""
+    if choice.get("finish_reason") == "length":
+        # reasoning models spend max_tokens on thinking; a cut answer must never count as a result
+        raise Truncated(f"output cut at max_tokens={max_tokens}", resp.get("usage"))
+    if not content.strip():
+        raise RuntimeError("empty response")
+    return content, resp.get("usage")
+
+
+class Truncated(RuntimeError):
+    def __init__(self, msg, usage):
+        super().__init__(msg); self.usage = usage
+
+
+def repo_cfg(path, key):
+    """value of 'key:' in <repo>/.orkestra/config.md for a path under <repo>/.orkestra/runs/ ('' if none)"""
+    m = re.search(r"^(.*)/\.orkestra/runs/", str(Path(path).resolve()))
+    if not m:
+        return ""
+    try:
+        for line in (Path(m.group(1)) / ".orkestra/config.md").read_text().splitlines():
+            mm = re.match(rf"^{key}:\s*(\S+)", line)
+            if mm and not mm.group(1).startswith("<"):
+                return mm.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def cmd_gen(a):
+    for pth in (a.out, a.inp):
+        if pth != "-" and repo_cfg(pth, "cheap_text") == "off" and os.environ.get("ORK_OR_FORCE") != "1":
+            sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'cheap_text: off'")
+        if pth != "-" and repo_cfg(pth, "deepseek") == "off" and a.provider != "openrouter":
+            a.provider = "openrouter"  # deepseek: off keeps code away from Deploy too
+    text = sys.stdin.read() if a.inp == "-" else Path(a.inp).read_text()
+    for pat in SECRET_PATTERNS:
+        if re.search(pat, text):
+            sys.exit("ork-or: input looks like it contains a secret; refusing to send it to a third-party model. Use Codex or a Claude subagent.")
+    kind = TASK_KIND.get(a.task, "text")
+    attempts = []  # (tool, base, key, model, max_tokens)
+    dkey = None
+    if a.provider in ("auto", "deploy"):
+        try:
+            dkey = load_deploy_key()
+        except SystemExit:
+            if a.provider == "deploy":
+                raise
+            print("  skip -> deploy: credential malformed (provider skipped)", file=sys.stderr)
+    if a.provider == "deploy" and not dkey:
+        sys.exit("ork-or: no Deploy key (env DEPLOY_API_KEY or Keychain service orkestra-deploy)")
+    if dkey:
+        # reasoning models spend tokens on thinking first; give them more room
+        attempts.append(("deploy", DEPLOY_API, dkey, a.model or DEPLOY_MODELS[kind], max(a.max_tokens, 8000)))
+    if a.provider in ("auto", "openrouter"):
+        okey = None
+        try:
+            okey = load_key()
+        except SystemExit:
+            if not attempts:
+                raise
+        if okey:
+            if a.model and a.provider == "openrouter":
+                if not a.model.endswith(":free"):
+                    sys.exit("ork-or: only ':free' models are allowed on OpenRouter")
+                cands = [a.model]
+            else:
+                try:
+                    cands = free_models(kind)[:5]
+                except SystemExit:
+                    cands = []
+            attempts += [("openrouter", API, okey, m, a.max_tokens) for m in cands]  # truncated -> 2x once
+    if not attempts:
+        sys.exit("ork-or: no provider available")
+    run = a.run or run_from_path(a.out)
+    last_err = ""
+    MAXCAP = int(os.environ.get("ORK_OR_MAX_TOKENS_CAP", "32000"))
+    i, retried = 0, set()
+    while i < len(attempts):
+        tool, base, key, model, mt = attempts[i]; i += 1
+        t0 = time.time()
+        try:
+            content, usage = call_chat(base, key, model, a.task, text, mt)
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(content)
+            log_usage(model, run, time.time() - t0, "ok", usage, tool)
+            print(f"{tool} ok: {model} -> {a.out}")
+            return
+        except Truncated as e:
+            last_err = f"{tool}/{model}: {safe_err(e)}"
+            log_usage(model, run, time.time() - t0, "truncated", e.usage, tool)
+            if mt * 2 <= MAXCAP and (tool, model) not in retried:  # same model ONCE more with twice the room
+                retried.add((tool, model))
+                attempts.insert(i, (tool, base, key, model, mt * 2))
+            print("  retry ->", last_err, file=sys.stderr)
+            continue
+        except urllib.error.HTTPError as e:
+            last_err = f"{tool}/{model}: HTTP {e.code} (response body withheld)"  # never echo a response body
+        except Exception as e:
+            last_err = f"{tool}/{model}: {safe_err(e)}"
+        log_usage(model, run, time.time() - t0, "fail", None, tool)
+        print("  retry ->", last_err, file=sys.stderr)
+    sys.exit(f"ork-or: all providers failed. last: {last_err}")
+
+
+def cmd_models(a):
+    for m in free_models(TASK_KIND.get(a.task, "text"))[:15]:
+        print(m)
+
+
+def cmd_key(_):
+    dk = load_deploy_key()
+    print("deploy:", "key present" if dk else "no key (Keychain service orkestra-deploy)",
+          f"| text={DEPLOY_MODELS['text']} code={DEPLOY_MODELS['code']} | {DEPLOY_API}")
+    if dk and os.environ.get("ORK_OR_PING") == "1":
+        try:
+            call_chat(DEPLOY_API, dk, DEPLOY_MODELS["text"], "generic", "Reply with OK.", 200)
+            print("deploy: ping ok")
+        except urllib.error.HTTPError as e:
+            print(f"deploy: ping failed HTTP {e.code}")
+        except Exception as e:
+            print(f"deploy: ping failed {safe_err(e)}")
+    try:
+        d = http("GET", "/key", load_key()).get("data", {})
+    except urllib.error.HTTPError as e:
+        sys.exit(f"ork-or: key check failed: HTTP {e.code}")
+    except Exception as e:
+        sys.exit(f"ork-or: key check failed: {safe_err(e)}")
+    print("openrouter:", json.dumps({k: d.get(k) for k in ("label", "usage", "limit", "limit_remaining", "is_free_tier", "rate_limit")}, indent=1))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    g = sp.add_parser("gen")
+    g.add_argument("--task", default="generic", choices=list(SYSTEM))
+    g.add_argument("--in", dest="inp", required=True)
+    g.add_argument("--out", required=True)
+    g.add_argument("--model")
+    g.add_argument("--provider", default="auto", choices=["auto", "deploy", "openrouter"])
+    g.add_argument("--run")
+    g.add_argument("--max-tokens", type=int, default=8000)
+    m = sp.add_parser("models")
+    m.add_argument("--task", default="generic")
+    sp.add_parser("key")
+    a = ap.parse_args()
+    {"gen": cmd_gen, "models": cmd_models, "key": cmd_key}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

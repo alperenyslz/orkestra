@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""ork-freeze: freeze acceptance tests so no agent can make them pass by editing them (kiln "The Law").
+
+  ork-freeze save  <worktree> <run-dir> [--since <ref>] [--task <id>] [--all]
+      hash the test files changed in <worktree> since <ref> (default: the run's base branch), committed or not,
+      into <run-dir>/frozen.json. Only test-looking paths (tests/, test_*, *_test.*, *.test.*, *.spec.*,
+      Tests/, __tests__/) unless --all. Called automatically when task "t0" (tests-first) finishes.
+  ork-freeze check <worktree> <run-dir>
+      ORK_FREEZE {"tampered": [...], "frozen": N}; exit 3 if any frozen file changed or disappeared, else 0.
+      (Called by ork_task_result and ork-verify check.)
+  ork-freeze show  <run-dir>
+  ork-freeze clear <run-dir>      unfreeze (only with the user's OK: the tests themselves were wrong)
+
+frozen.json: {"task": "t0", "ts": "...", "files": {"<repo-relative path>": "<sha256>"}}
+"""
+import hashlib, json, os, re, subprocess, sys, time
+
+TESTISH = re.compile(r"(^|/)(tests?|Tests|__tests__|spec)/|(^|/)test_[^/]+$|_test\.[^/]+$|\.(test|spec)\.[^/]+$|Tests?\.swift$")
+
+
+def git(wt, *a):
+    p = subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def sha(path):
+    try:
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    except OSError:
+        return None
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"): print(__doc__); return 0
+    cmd = a[0]
+    if cmd in ("show", "clear"):
+        p = os.path.join(a[1], "frozen.json")
+        if cmd == "show": print(open(p).read() if os.path.exists(p) else "nothing frozen"); return 0
+        if os.path.exists(p): os.rename(p, p + f".cleared-{int(time.time())}")
+        print("unfrozen"); return 0
+    if cmd not in ("save", "check") or len(a) < 3: print(__doc__); return 1
+    wt, rd = os.path.abspath(a[1]), os.path.abspath(a[2])
+    fz = os.path.join(rd, "frozen.json")
+    if cmd == "check":
+        if not os.path.exists(fz):
+            print('ORK_FREEZE {"tampered": [], "frozen": 0}'); return 0
+        d = json.load(open(fz))
+        bad = [p for p, h in d["files"].items() if sha(os.path.join(wt, p)) != h]
+        print("ORK_FREEZE " + json.dumps({"tampered": bad, "frozen": len(d["files"]), "task": d.get("task")}))
+        return 3 if bad else 0
+    since = a[a.index("--since") + 1] if "--since" in a else (open(os.path.join(rd, "base")).read().strip()
+                                                              if os.path.exists(os.path.join(rd, "base")) else "HEAD")
+    task = a[a.index("--task") + 1] if "--task" in a else os.path.basename(wt)
+    allf = "--all" in a
+    files = set(git(wt, "diff", "--name-only", since).splitlines())
+    files |= set(git(wt, "ls-files", "--others", "--exclude-standard").splitlines())
+    files = sorted(f for f in files if f and os.path.isfile(os.path.join(wt, f)) and (allf or TESTISH.search(f)))
+    if not files:
+        print('ORK_FREEZE {"saved": 0, "note": "no test files changed"}'); return 0
+    os.makedirs(rd, exist_ok=True)
+    json.dump({"task": task, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+               "files": {f: sha(os.path.join(wt, f)) for f in files}}, open(fz, "w"), indent=1)
+    print("ORK_FREEZE " + json.dumps({"saved": len(files), "files": files[:20], "task": task}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""ork-fixbrief: write ONE fix brief from the last review's BLOCKING items and the last failing verify.
+Saves the conductor from hand-writing fix briefs; all findings of a review go into one fix task.
+
+  ork-fixbrief <run-dir> <fix-id> [--review <review.md>] [--verify <verify.<task>.json>] [--all] [--note "<text>"]
+
+  --review  default: the file named in <run-dir>/last_review_out
+  --verify  default: the newest <run-dir>/verify.*.json whose result is "fail" (its NEW failure lines)
+  --all     also take BLOCKING items without "evidence:" (by default those count as ADVISORY and are skipped)
+  --note    one extra line of task-specific context from the conductor
+
+Writes <run-dir>/<fix-id>.brief.md (acceptance check = the project's verify command) and prints
+  ORK_FIXBRIEF {"brief": "...", "items": N, "skipped_no_evidence": N, "verify_failures": N, "risky": [...], "owner": "..."}
+Dispatch it like any brief, to the suggested owner: DeepSeek (`ork-ds run` directly in the integration
+worktree, no new worktree), or ork-builder when a risky file is involved.
+"""
+import glob, json, os, re, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _ork_policy as P
+
+
+def blocking_items(path):
+    items, on = [], False
+    for line in open(path, errors="ignore"):
+        s = line.rstrip()
+        if re.match(r"^\s*BLOCKING:", s): on = True; continue
+        if re.match(r"^\s*(ADVISORY|VERDICT|TESTS|PREVIOUS):", s): on = False; continue
+        if on and re.match(r"^\s*[-*]\s+\S", s) and not re.match(r"^\s*[-*]\s+none\b", s, re.I):
+            items.append(re.sub(r"^\s*[-*]\s+", "", s))
+    return items
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] in (["-h"], ["--help"]): print(__doc__); return 0
+    if len(a) < 2: print(__doc__); return 1
+    rd, fid = os.path.abspath(a[0]), a[1]
+    opts = {"--review": None, "--verify": None, "--note": None}
+    allb = "--all" in a
+    for k in opts:
+        if k in a: opts[k] = a[a.index(k) + 1]
+    rv = opts["--review"]
+    if not rv and os.path.exists(os.path.join(rd, "last_review_out")):
+        rv = open(os.path.join(rd, "last_review_out")).read().strip()
+    items, skipped = [], 0
+    if rv and os.path.exists(rv):
+        for it in blocking_items(rv):
+            if allb or "evidence:" in it.lower(): items.append(it)
+            else: skipped += 1
+    vf = opts["--verify"]
+    if not vf:
+        cands = sorted(glob.glob(os.path.join(rd, "verify.*.json")), key=os.path.getmtime, reverse=True)
+        for c in cands:
+            if os.path.basename(c) == "verify.baseline.json": continue
+            try:
+                if json.load(open(c)).get("result") == "fail": vf = c; break
+            except ValueError:
+                pass
+    vfail = json.load(open(vf)).get("new", []) if vf and os.path.exists(vf) else []
+    if not items and not vfail:
+        print('ORK_FIXBRIEF {"brief": "", "items": 0, "skipped_no_evidence": %d, "verify_failures": 0}' % skipped)
+        print("nothing to fix (no BLOCKING item with evidence, no failing verify)", file=sys.stderr)
+        return 0
+    files = sorted({m.group(1) for it in items for m in [re.match(r"`?([\w./-]+\.\w+)(:\d+)?", it)] if m})
+    verify = P.cfg(rd, "verify") or "<verify command>"
+    body = [f"# Task {fid}: fix review/verify findings", "<!-- ork:fix -->  (ork-ds: DeepSeek API first, low latency)", "",
+            "## Goal", "Fix every item below with the smallest correct change. Add or adjust a test for each item",
+            "where one is practical. Do not refactor or change anything else.", ""]
+    if items:
+        body += ["## Review findings (BLOCKING)"] + [f"- {it}" for it in items] + [""]
+    if vfail:
+        body += ["## New verify failures (not in the baseline)", "```"] + vfail + ["```", ""]
+    body += ["## Files",
+             "- Edit: " + (", ".join(files) if files else "the files named above") + ", and their tests",
+             "- Do NOT touch: anything unrelated to these items", ""]
+    if opts["--note"]:
+        body += ["## Task-specific context", opts["--note"], ""]
+    body += ["## Acceptance check", "```", verify, "```", ""]
+    fz = os.path.join(rd, "frozen.json")
+    if os.path.exists(fz):
+        body.insert(body.index("## Acceptance check"), "Frozen acceptance tests: do NOT edit them (the brief footer lists them); add new tests elsewhere.\n")
+    path = os.path.join(rd, f"{fid}.brief.md")
+    open(path, "w").write("\n".join(body))
+    # every evidenced defect goes to the project tablet (repeats bump a counter; briefs carry the index)
+    tab = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ork-tablet")
+    for it in items:
+        m = re.match(r"`?([\w./-]+?)(:\d+[-\d]*)?`?\s+(.*?)(\s*->|\s*\|\s*evidence:|$)", it)
+        text = f"{m.group(1)}: {m.group(3)}" if m else it.split("->")[0]
+        subprocess.run([sys.executable, tab, "add", "defect", text.strip()[:200], "--source", os.path.basename(rv or ""),
+                        "--run", os.path.basename(rd), "--repo", rd], capture_output=True)
+    risky = P.risky_files(files, P.risky_patterns(rd))
+    print("ORK_FIXBRIEF " + json.dumps({"brief": path, "items": len(items), "skipped_no_evidence": skipped,
+                                         "verify_failures": len(vfail), "risky": risky,
+                                         "owner": "ork-builder (risky files)" if risky else "DeepSeek"}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

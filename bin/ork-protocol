@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Render the shared Orkestra conductor protocol for a CLI host."""
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+HOSTS = {"claude-code": "SKILL.md", "codex": "AGENTS.md", "gemini": "GEMINI.md"}
+DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "protocol" / "CONDUCTOR.md"
+MARKER = rb"<!--[ \t]*(?:host:[ \t]*[a-z-]+(?:[ \t]*,[ \t]*[a-z-]+)*|/host)[ \t]*-->"
+# A marker on its own line consumes that line's newline. Inline markers consume only the comment.
+HOST_MARKER = re.compile(rb"^[ \t]*" + MARKER + rb"[ \t]*(?:\r?\n|$)|" + MARKER, re.MULTILINE)
+
+
+def render(source, host):
+    chunks = []
+    block_hosts = None
+    start = 0
+    for match in HOST_MARKER.finditer(source):
+        if block_hosts is None or host in block_hosts:
+            chunks.append(source[start:match.start()])
+        directive = match[0].strip()[4:-3].strip()
+        if directive == b"/host":
+            if block_hosts is None:
+                raise ValueError("closing host marker without an opening marker")
+            block_hosts = None
+        else:
+            if block_hosts is not None:
+                raise ValueError("nested host blocks")
+            block_hosts = [name.strip().decode("ascii") for name in directive[5:].split(b",")]
+            for name in block_hosts:
+                if name not in HOSTS:
+                    raise ValueError(f"unknown host in source: {name}")
+        start = match.end()
+    if block_hosts is not None:
+        raise ValueError("unclosed host block")
+    chunks.append(source[start:])
+    return b"".join(chunks)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    render_parser = commands.add_parser("render", help="render the protocol for a host")
+    render_parser.add_argument("--host", required=True, metavar="{" + ",".join(HOSTS) + "}")
+    render_parser.add_argument("--src", type=Path, default=DEFAULT_SOURCE)
+    render_parser.add_argument("--out", type=Path)
+    commands.add_parser("hosts", help="list hosts and their target files")
+    args = parser.parse_args()
+
+    if args.command == "hosts":
+        for host, filename in HOSTS.items():
+            print(f"{host}\t{filename}")
+        return 0
+
+    if args.host not in HOSTS:
+        render_parser.exit(1, f"ork-protocol: unknown host: {args.host}\n")
+    try:
+        output = render(args.src.read_bytes(), args.host)
+        if args.out is None:
+            sys.stdout.buffer.write(output)
+        else:
+            args.out.write_bytes(output)
+    except (OSError, ValueError) as error:
+        render_parser.exit(1, f"ork-protocol: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

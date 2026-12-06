@@ -1,0 +1,171 @@
+# Orkestra instrument registry, in kit order. This file is the last fallback: every ork-* command uses
+# it when $ORK_INSTRUMENTS and $ORK_CONF/instruments.toml are absent, so it reproduces TODAY's
+# instruments and routing exactly. Copy it to ~/.config/orkestra/instruments.toml to customize.
+#
+# Table order is the tie-break for routing order (ork-registry list / routing-table keep it).
+# `priority` reorders within one strength: lowest number first, unranked names follow in file order.
+
+[conductor]
+host = "claude-code"            # claude-code | codex | gemini
+
+# --- Codex (OpenAI ChatGPT plan) ---------------------------------------------------------------
+# Default coding + hard-backend + large-diff review instrument. gpt-6.2-sol/medium is the cheap
+# default; astra and effort high/xhigh/max are the expensive tier (ORK_CODEX_JUSTIFY, exit 2).
+[instrument.codex]
+kind        = "builtin"
+label       = "Codex"
+command     = "ork-codex"
+roles       = ["code", "review"]
+tools       = ["codex"]
+family      = "openai"
+tier        = "subscription-limited"
+strengths   = ["backend-hard", "review-large"]
+priority    = { review-large = 1 }
+models      = { default = "gpt-6.2-sol", expensive = ["gpt-6.2-astra"] }
+efforts     = { default = "medium", expensive = ["high", "xhigh", "max"] }
+model_env   = "ORK_CODEX_MODEL"
+effort_env  = "ORK_CODEX_EFFORT"
+justify_env = "ORK_CODEX_JUSTIFY"
+
+# --- Antigravity (agy, Google plan) ------------------------------------------------------------
+# UI work and its share of medium backend work. Neon orchestrator by default, Hydrogen for small
+# styling tweaks; any *-xhigh model is the expensive tier (ORK_AGY_JUSTIFY). Accounts are pooled
+# opt-in per instrument, so the pool stays off here.
+[instrument.agy]
+kind            = "builtin"
+label           = "agy"
+command         = "ork-ui"
+roles           = ["code", "review"]
+tools           = ["agy", "agy-review"]
+family          = "google"
+tier            = "subscription-limited"
+strengths       = ["ui", "ui-small", "backend-medium", "review-small", "review-large"]
+priority        = { review-small = 1, review-large = 2, backend-medium = 2 }
+models          = { default = "gemini-pro-orchestrator-neon", expensive = ["*-xhigh"] }
+strength_models = { ui-small = "gemini-4-hydrogen-medium" }
+model_env       = "ORK_AGY_MODEL"
+justify_env     = "ORK_AGY_JUSTIFY"
+pool            = "off"
+
+# --- DeepSeek ----------------------------------------------------------------------------------
+# Cheap backend/simple/tests/fix-loop worker, also a small/large-diff reviewer. Third party: never
+# sees secrets or customer code (honors `deepseek: off`). deploy-code is the Deploy-bridge tool id
+# the run scripts write to results.jsonl, so family_of() maps it to "deepseek" for the review rule.
+[instrument.deepseek]
+kind        = "builtin"
+label       = "DeepSeek"
+command     = "ork-ds"
+roles       = ["code", "review"]
+tools       = ["deepseek", "deploy-code"]
+family      = "deepseek"
+tier        = "cheap"
+third_party = true
+strengths   = ["backend-simple", "backend-medium", "tests", "fix-loop", "review-small", "review-large"]
+priority    = { backend-medium = 1, review-small = 2, review-large = 3 }
+models      = { default = "deepseek-flash", expensive = ["deepseek-v4-pro"] }
+model_env   = "ORK_DS_MODEL"
+justify_env = "ORK_DS_JUSTIFY"
+
+# --- Gemini CLI (ork-ui with ORK_UI=gemini) ----------------------------------------------------
+# Same instrument as agy but through the Gemini CLI. Today's default is agy, so this stays disabled
+# until the user sets ORK_UI=gemini (then enable it here as well).
+[instrument.gemini]
+kind      = "builtin"
+label     = "gemini"
+command   = "ork-ui"
+enabled   = false
+roles     = ["code"]       # no review role: ork-ui review always uses agy (ork-run gemini review exits 4)
+tools     = ["gemini"]
+family    = "google"
+tier      = "subscription-limited"
+strengths = ["ui", "ui-small", "backend-medium"]
+models    = { default = "gemini-pro-orchestrator-neon", expensive = ["*-xhigh"] }
+strength_models = { ui-small = "gemini-4-hydrogen-medium" }
+model_env = "ORK_GEMINI_MODEL"
+env       = { ORK_UI = "gemini" }
+# run it with ORK_UI=gemini (same ork-ui script, Gemini CLI backend)
+
+# --- ork-or (cheap text: Deploy.com, OpenRouter free fallback) ---------------------------------
+# Low-risk text work (summaries, docs, boilerplate, commit messages, test skeletons). Third party:
+# the script refuses inputs that look like secrets.
+[instrument.ork-or]
+kind        = "builtin"
+label       = "ork-or"
+command     = "ork-or"
+roles       = ["text"]
+tools       = ["ork-or"]
+family      = "deploy"
+tier        = "cheap"
+third_party = true
+strengths   = ["text"]
+models      = { default = "deploy (auto)" }
+
+# --- ork-builder (Claude Agent, anthropic family) ----------------------------------------------
+# Risky files (security, auth, payments, migrations), merge conflicts and last-tier fixes; also the
+# last review fallback. Last in review order, so every non-builder family reviews before it.
+[instrument.ork-builder]
+kind      = "claude-agent"
+label     = "ork-builder"
+roles     = ["code", "review"]
+tools     = ["ork-builder"]
+family    = "anthropic"
+tier      = "subscription-limited"
+strengths = ["risky", "review-small", "review-large"]
+priority  = { review-small = 3, review-large = 4 }
+models    = { default = "sonnet" }
+
+# --- ork-scout (Claude Agent, read-only recon) -------------------------------------------------
+# Cheap read-only codebase reconnaissance; never writes.
+[instrument.ork-scout]
+kind      = "claude-agent"
+label     = "ork-scout"
+roles     = ["recon"]
+tools     = ["ork-scout"]
+family    = "anthropic"
+tier      = "subscription-limited"
+strengths = ["recon"]
+models    = { default = "haiku" }
+
+# --- Other kinds (commented-out examples) ------------------------------------------------------
+# A generic CLI wrapped by `ork-run`: placeholders {worktree} {brief} {prompt_file} {out} {model}
+# {effort} {base}, each value shell-quoted by the runner.
+# [instrument.mycli]
+# kind    = "cli"
+# label   = "My CLI"
+# roles   = ["code", "review"]
+# run     = "mycli --cwd {worktree} --prompt-file {prompt_file} --out {out}"
+# review  = "mycli review --base {base} --out {out}"
+# models  = { default = "mycli-default", expensive = ["mycli-pro*"] }
+# efforts = { default = "medium", expensive = ["max"] }
+
+# An OpenAI-compatible HTTP endpoint (Ollama, LM Studio, vLLM, OpenRouter, ...).
+# [instrument.local]
+# kind        = "openai-api"
+# base_url    = "http://127.0.0.1:11434/v1"
+# secret      = "LOCAL_API_KEY"        # env var; Keychain service defaults to orkestra-local
+# family      = "local"
+# tier        = "free"
+# strengths   = ["text", "backend-simple"]
+# models      = { default = "qwen3-coder" }
+
+# An Anthropic-compatible HTTP endpoint.
+# [instrument.anthropic]
+# kind        = "anthropic-api"
+# base_url    = "https://api.anthropic.com"
+# secret      = "ANTHROPIC_API_KEY"
+# secret_service = "orkestra-anthropic"   # optional Keychain service override
+# family      = "anthropic"
+# tier        = "cheap"
+# strengths   = ["review-small", "backend-medium"]
+# models      = { default = "claude-sonnet-4-5" }
+
+# Headless Claude Code pointed at another API's base URL (today's ork-ds approach, generalized).
+# [instrument.bridge]
+# kind        = "claude-code-proxy"
+# base_url    = "https://api.example.com/anthropic"
+# secret      = "BRIDGE_API_KEY"
+# family      = "example"
+# tier        = "cheap"
+# third_party = true
+# strengths   = ["backend-medium", "fix-loop"]
+# models      = { default = "example-flash" }

@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""ork-setup: set up Orkestra (conductor, instruments, accounts, policy) from a terminal wizard or an answers file.
+
+  ork-setup                                   wizard (needs a TTY); nothing is written until the final confirm
+  ork-setup --answers FILE [--dry-run] [--yes]
+                                              non-interactive: validate FILE, print the plan, apply it
+                                              (--dry-run prints the plan and writes nothing)
+  ork-setup --print-answers-template          print a commented answers file template
+  ork-setup instrument add                    add one API instrument (openai-api | anthropic-api); TTY
+  ork-setup accounts add <instrument> <name>  register an account for an instrument
+  ork-setup conductor <host> [--uninstall|--adopt]  install/remove (--adopt: own identical legacy files)
+                                               the conductor protocol (claude-code|codex|gemini)
+  ork-setup status                            conductor status + registry/policy paths
+
+An answers file never holds a secret value. API keys are typed hidden in the wizard (getpass, stored through
+the secret store), read from an environment variable named by [[secret]] from_env, or set once with
+`ork-secret set <service>`. They never appear in argv, output or logs.
+Exit codes: 0 ok, 1 error, 2 bad usage (also: no TTY and no --answers), 4 missing tool, 10 refused to touch user data.
+Env: ORK_CONF (config dir), ORK_SETUP_NO_DOCTOR=1 skips the final ork-doctor run.
+"""
+import getpass
+import os
+import subprocess
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+if BIN not in sys.path:
+    sys.path.insert(0, BIN)
+
+import _ork_policy_file
+import _ork_registry
+import _ork_secrets
+import _ork_setup as S
+
+HOST_OF = {"claude": "claude-code", "codex": "codex", "gemini": "gemini"}
+API_KINDS = ("openai-api", "anthropic-api")
+AUTONOMY = ("plan-approve", "auto-local", "ask-every-step")
+PUSH = ("never", "ask", "allowed-branches")
+MERGE = ("ask", "never")
+
+TOS_WARNING = """
+WARNING: account pooling (pool = "auto") rotates requests across several accounts of one provider.
+Many providers' terms of service forbid sharing or rotating accounts to get around usage limits, and
+they may suspend accounts that do. You are responsible for staying within the terms of each provider.
+Only enable it for accounts you own and where the terms allow it."""
+
+TEMPLATE = """# ork-setup answers file. Apply with: ork-setup --answers FILE [--dry-run] [--yes]
+# NEVER put a secret value here: a key named value / key / token / password is rejected.
+
+[setup]
+conductor = "claude-code"      # claude-code | codex | gemini | none
+install_conductor = true
+
+# One [[instrument]] per instrument; fields as in instruments.toml [instrument.<name>].
+# [[instrument]]
+# name = "codex"
+# kind = "builtin"
+# command = "ork-codex"
+# roles = ["code"]
+# family = "openai"
+# tier = "subscription-limited"
+#
+# An API instrument (its key comes from a [[secret]] below or `ork-secret set`):
+# [[instrument]]
+# name = "deepseek"
+# kind = "openai-api"
+# base_url = "https://api.deepseek.com/v1"
+# secret = "DEEPSEEK_API_KEY"
+# family = "deepseek"
+# tier = "cheap"
+# strengths = ["backend-simple"]
+# models = { default = "deepseek-chat" }
+
+# [[account]]
+# instrument = "agy"
+# name = "work"
+
+# Pooling rotates accounts and may break provider terms: it is applied ONLY with consent.
+# [pool]
+# agy = "auto"
+# [consent]
+# pool_tos = false             # set true only after the user read the provider terms warning
+
+# [policy]                     # any policy.toml keys
+# autonomy = "plan-approve"
+# push = "never"
+# merge_main = "ask"
+# [policy.budget]
+# paid_usd_per_run = 1.50
+# paid_usd_per_day = 5.00
+
+# The value is read from this environment variable when the plan is applied (never stored here).
+# [[secret]]
+# service = "orkestra-deepseek"
+# from_env = "DEEPSEEK_API_KEY"
+"""
+
+
+class Abort(Exception):
+    """The user declined; nothing was written."""
+
+
+def say(msg=""):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def err(msg):
+    sys.stderr.write("ork-setup: %s\n" % msg)
+
+
+def has_tty():
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def conf_dir():
+    return S._conf_dir()
+
+
+# --- prompts -----------------------------------------------------------------
+
+def ask(prompt, default=""):
+    raw = input("%s%s: " % (prompt, " [%s]" % default if default else ""))
+    raw = raw.strip()
+    return raw or default
+
+
+def yesno(prompt, default=False):
+    raw = input("%s [%s]: " % (prompt, "Y/n" if default else "y/N")).strip().lower()
+    if not raw:
+        return default
+    return raw in ("y", "yes")
+
+
+def choose(prompt, options, default):
+    while True:
+        raw = ask("%s (%s)" % (prompt, "/".join(options)), default)
+        if raw in options:
+            return raw
+        say("  choose one of: %s" % ", ".join(options))
+
+
+# --- shared building blocks ---------------------------------------------------
+
+def render_plan(actions):
+    """Human summary of plan actions; never prints file text or secret values."""
+    lines = []
+    for action in actions:
+        if action.get("op") == "backup":
+            lines.append("  backup   %s" % action.get("path"))
+        else:
+            lines.append("  %-8s %s  (%s)" % (action.get("op"), action.get("path"), action.get("detail")))
+    return lines
+
+
+def fold_pool(answers, conf):
+    """Copy [pool] modes into the instrument entries (plan() does not); needs [consent] for auto."""
+    pool = answers.get("pool") or {}
+    if not pool:
+        return answers
+    if any(mode == "auto" for mode in pool.values()) and not (answers.get("consent") or {}).get("pool_tos"):
+        raise S.SetupError("pool = auto needs explicit consent ([consent] pool_tos = true)")
+    entries = [dict(e) for e in answers.get("instrument") or []]
+    by_name = dict((e["name"], e) for e in entries)
+    existing = None
+    for name, mode in pool.items():
+        if name not in by_name:
+            if existing is None:
+                existing = _existing_instruments(conf)
+            if name not in existing:
+                raise S.SetupError("[pool] %s: no such instrument (add it first)" % name)
+            body = dict(existing[name])
+            body["name"] = name
+            by_name[name] = body
+            entries.append(body)
+        by_name[name]["pool"] = mode
+    out = dict(answers)
+    out["instrument"] = entries
+    return out
+
+
+def _existing_instruments(conf):
+    path = os.path.join(conf, "instruments.toml")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "rb") as fh:
+            raw = S._toml().load(fh)
+    except Exception as exc:
+        raise S.SetupError("cannot read %s: %s" % (path, exc))
+    table = raw.get("instrument") if isinstance(raw, dict) else None
+    return table if isinstance(table, dict) else {}
+
+
+def blank_answers():
+    return {"setup": {"conductor": "none", "install_conductor": False}, "instrument": [], "account": [],
+            "pool": {}, "consent": {"pool_tos": False}, "policy": {}, "secret": []}
+
+
+def run_doctor():
+    if os.environ.get("ORK_SETUP_NO_DOCTOR") == "1":
+        return
+    doctor = os.path.join(BIN, "ork-doctor")
+    say("\nRunning ork-doctor:")
+    try:
+        subprocess.call([doctor])
+    except OSError as exc:
+        err("cannot run ork-doctor: %s" % exc)
+
+
+def commit(answers, pending_keys, confirm):
+    """plan -> summary -> (confirm) -> apply -> hidden keys -> doctor. Returns the exit code."""
+    conf = conf_dir()
+    answers = fold_pool(answers, conf)
+    actions = S.plan(answers, conf)
+    for name, _ in pending_keys:
+        actions.append({"op": "secret", "path": _ork_secrets.secrets_path(), "detail":
+                        "store the typed key for %s (hidden input)" % name})
+    if not actions:
+        say("Nothing to do.")
+        return 0
+    say("\nPlan:")
+    for line in render_plan(actions):
+        say(line)
+    if confirm is None:  # dry run
+        say("\nDry run: nothing written.")
+        return 0
+    if confirm and not yesno("\nApply this plan?", False):
+        raise Abort()
+    for line in S.apply([a for a in actions if "service" in a or a["op"] != "secret"]):
+        say(line)
+    for service, value in pending_keys:
+        try:
+            backend = _ork_secrets.set(service, value)
+        except _ork_secrets.SecretError as exc:
+            raise S.SetupError("secret %s: %s" % (service, exc))
+        say("stored secret %s in %s" % (service, backend))
+    return 0
+
+
+# --- wizard questions ---------------------------------------------------------
+
+def ask_api_instrument(taken):
+    """One API instrument -> (entry, secret_answer|None, (service, typed_key)|None) or None."""
+    kind = choose("API kind", API_KINDS, "openai-api")
+    name = ask("Instrument name")
+    if not S.INSTRUMENT_RE.match(name or ""):
+        say("  invalid name (letters, digits, _ . -); skipped")
+        return None
+    if name in taken:
+        say("  %s is already chosen; skipped" % name)
+        return None
+    default_url = "https://api.anthropic.com" if kind == "anthropic-api" else "http://127.0.0.1:11434/v1"
+    base_url = ask("Base URL", default_url)
+    if S.url_has_credentials(base_url):
+        say("  URL contains credentials; remove them (use the environment variable for the key); skipped")
+        return None
+    model = ask("Default model")
+    env_name = ask("Environment variable name for the key (blank = no key)", "")
+    entry = {"name": name, "kind": kind, "label": name, "family": name, "tier": "cheap",
+             "roles": ["code"], "strengths": ["backend-simple"], "base_url": base_url}
+    if not S._local_url(base_url):
+        # an external endpoint receives the code: third party unless the user explicitly trusts it
+        say("  %s is an external endpoint: your code would be sent to a third party." % base_url)
+        trusted = yesno("  Do you explicitly trust it like a first-party service (skip the code-sharing policy)?", False)
+        entry["third_party"] = not trusted
+    if model:
+        entry["models"] = {"default": model}
+    if env_name:
+        if not S.ENV_RE.match(env_name):
+            say("  invalid environment variable name; skipped")
+            return None
+        entry["secret"] = env_name
+    problems = _ork_registry.validate({"instrument": {name: dict((k, v) for k, v in entry.items() if k != "name")}})
+    if problems:
+        for p in problems:
+            say("  " + p)
+        return None
+    service = "orkestra-" + name
+    secret_answer, typed = None, None
+    if env_name:
+        if os.environ.get(env_name):
+            if yesno("  $%s is set. Store its value as %s (from_env)?" % (env_name, service), True):
+                secret_answer = {"service": service, "from_env": env_name}
+        if secret_answer is None:
+            value = getpass.getpass("  API key for %s (hidden, Enter to skip): " % name)
+            if value:
+                typed = (service, value)
+            else:
+                say("  no key stored; run `ork-secret set %s` later" % service)
+    return entry, secret_answer, typed
+
+
+def wizard():
+    answers = blank_answers()
+    pending = []
+    say("Orkestra setup. Nothing is written until you confirm at the end (Ctrl-C quits safely).\n")
+    detected = S.detect()
+    say("Detected tools:")
+    for item in detected:
+        say("  %-8s %s" % (item["name"], item["version"] or "(version unknown)"))
+    if not detected:
+        say("  none")
+
+    hosts = []
+    for item in detected:
+        host = HOST_OF.get(item["name"])
+        if host and host not in hosts:
+            hosts.append(host)
+    options = hosts + ["none"]
+    say("\nConductor (the AI CLI you talk to): %s" % ", ".join(options))
+    conductor = choose("Conductor", options, options[0])
+    answers["setup"] = {"conductor": conductor, "install_conductor": conductor != "none"}
+
+    say("\nInstruments (the workers that get tasks):")
+    for entry in S.suggest_instruments(detected):
+        if yesno("  Enable %s?" % entry["name"], True):
+            entry = dict(entry)
+            entry["enabled"] = True
+            answers["instrument"].append(entry)
+
+    taken = set(e["name"] for e in answers["instrument"])
+    while yesno("\nAdd an API instrument (openai-api / anthropic-api)?", False):
+        got = ask_api_instrument(taken)
+        if not got:
+            continue
+        entry, secret_answer, typed = got
+        answers["instrument"].append(entry)
+        taken.add(entry["name"])
+        if secret_answer:
+            answers["secret"].append(secret_answer)
+        if typed:
+            pending.append(typed)
+
+    while yesno("\nAdd an account (second login) for an instrument?", False):
+        instrument = ask("  Instrument")
+        name = ask("  Account name")
+        if not (S.INSTRUMENT_RE.match(instrument or "") and S.ACCOUNT_RE.match(name or "") and name != "a"):
+            say("  invalid instrument or account name; skipped")
+            continue
+        answers["account"].append({"instrument": instrument, "name": name})
+
+    with_accounts = sorted(set(a["instrument"] for a in answers["account"]))
+    if with_accounts and yesno("\nEnable account pooling (pool = auto)?", False):
+        say(TOS_WARNING)
+        for name in with_accounts:
+            if input('  Type "yes" to enable pool = auto for %s: ' % name).strip() == "yes":
+                answers["pool"][name] = "auto"
+                answers["consent"]["pool_tos"] = True
+
+    say("\nPolicy (how much the conductor may do alone):")
+    defaults = _ork_policy_file.DEFAULTS
+    policy = {"autonomy": choose("autonomy", AUTONOMY, defaults["autonomy"]),
+              "push": choose("push", PUSH, defaults["push"]),
+              "merge_main": choose("merge_main", MERGE, defaults["merge_main"])}
+    budget = {}
+    for key in ("paid_usd_per_run", "paid_usd_per_day"):
+        base = (defaults.get("budget") or {}).get(key, defaults.get(key))
+        while True:
+            raw = ask("budget %s (USD)" % key, "%.2f" % float(base))
+            try:
+                budget[key] = float(raw)
+                break
+            except ValueError:
+                say("  not a number")
+    policy["budget"] = budget
+    problems = _ork_policy_file.validate(policy)
+    if problems:
+        raise S.SetupError("policy: " + "; ".join(problems))
+    answers["policy"] = policy
+    code = commit(answers, pending, confirm=True)
+    if code == 0:
+        run_doctor()
+    return code
+
+
+# --- commands -----------------------------------------------------------------
+
+def cmd_answers(path, dry_run, yes):
+    answers = S.load_answers(path)
+    confirm = None if dry_run else (False if (yes or not has_tty()) else True)
+    code = commit(answers, [], confirm)
+    if not dry_run and code == 0:
+        run_doctor()
+    return code
+
+
+def cmd_instrument_add():
+    if not has_tty():
+        err("`instrument add` needs a terminal (or use --answers FILE)")
+        return 2
+    got = ask_api_instrument(set())
+    if not got:
+        return 1
+    entry, secret_answer, typed = got
+    answers = blank_answers()
+    answers["instrument"] = [entry]
+    if secret_answer:
+        answers["secret"].append(secret_answer)
+    return commit(answers, [typed] if typed else [], confirm=True)
+
+
+def cmd_accounts_add(instrument, name):
+    if not (S.INSTRUMENT_RE.match(instrument) and S.ACCOUNT_RE.match(name) and name != "a"):
+        err("invalid instrument or account name")
+        return 2
+    answers = blank_answers()
+    answers["account"] = [{"instrument": instrument, "name": name}]
+    return commit(answers, [], confirm=False)
+
+
+def cmd_conductor(host, uninstall, adopt=False):
+    if host not in _ork_registry.CONDUCTOR_HOSTS:
+        err("unknown host %r (expected %s)" % (host, ", ".join(_ork_registry.CONDUCTOR_HOSTS)))
+        return 2
+    import _ork_setup_conductor as C
+    lines = C.uninstall(host) if uninstall else C.install(host, adopt=adopt)
+    for line in lines:
+        say(line)
+    return 0
+
+
+def cmd_status():
+    import _ork_setup_conductor as C
+    say("conductor:")
+    for host, state in C.status().items():
+        say("  %-12s %s" % (host, state))
+    try:
+        registry = _ork_registry.resolve()
+    except _ork_registry.RegistryError as exc:
+        registry = "(none: %s)" % exc
+    say("registry: %s" % registry)
+    say("policy:   %s" % (_ork_policy_file.path_of() or "(built-in defaults)"))
+    say("config:   %s" % conf_dir())
+    return 0
+
+
+def usage_error(msg):
+    err(msg)
+    sys.stderr.write("usage: ork-setup [--answers FILE [--dry-run] [--yes]] [--print-answers-template] | "
+                     "instrument add | accounts add <instrument> <name> | conductor <host> [--uninstall|--adopt] | status\n")
+    return 2
+
+
+def main(argv):
+    args = argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 0
+    if args and args[0] == "status" and len(args) == 1:
+        return cmd_status()
+    if args and args[0] == "instrument":
+        if args[1:] == ["add"]:
+            return cmd_instrument_add()
+        return usage_error("expected: instrument add")
+    if args and args[0] == "accounts":
+        if len(args) == 4 and args[1] == "add":
+            return cmd_accounts_add(args[2], args[3])
+        return usage_error("expected: accounts add <instrument> <name>")
+    if args and args[0] == "conductor":
+        rest = args[1:]
+        uninstall = "--uninstall" in rest
+        adopt = "--adopt" in rest
+        rest = [a for a in rest if a not in ("--uninstall", "--adopt")]
+        if len(rest) != 1 or (uninstall and adopt):
+            return usage_error("expected: conductor <host> [--uninstall|--adopt]")
+        return cmd_conductor(rest[0], uninstall, adopt)
+
+    answers_path, dry_run, yes, template = None, False, False, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--answers" and i + 1 < len(args):
+            answers_path = args[i + 1]
+            i += 1
+        elif a.startswith("--answers="):
+            answers_path = a.split("=", 1)[1]
+        elif a == "--dry-run":
+            dry_run = True
+        elif a == "--yes":
+            yes = True
+        elif a == "--print-answers-template":
+            template = True
+        else:
+            return usage_error("unknown argument %r" % a)
+        i += 1
+    if template:
+        sys.stdout.write(TEMPLATE)
+        return 0
+    if answers_path:
+        return cmd_answers(answers_path, dry_run, yes)
+    if dry_run or yes:
+        return usage_error("--dry-run/--yes need --answers FILE")
+    if not has_tty():
+        err("no terminal and no --answers: pass --answers FILE, or run `/orkestra setup` from your AI CLI chat")
+        return 2
+    return wizard()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.stderr.write("\nork-setup: interrupted; nothing was written.\n")
+        sys.exit(130)
+    except EOFError:
+        sys.stderr.write("\nork-setup: input closed; nothing was written.\n")
+        sys.exit(1)
+    except Abort:
+        say("Cancelled; nothing was written.")
+        sys.exit(0)
+    except S.SetupError as exc:
+        err(str(exc))
+        sys.exit(1)
+    except (ImportError, ValueError) as exc:
+        err(str(exc))
+        sys.exit(1)

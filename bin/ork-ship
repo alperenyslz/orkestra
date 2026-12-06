@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# ork-ship: push one local branch under the recorded run policy.
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+
+usage() { echo 'Usage: ork-ship <run-dir> <branch> [--remote origin]'; }
+case "${1:-}" in -h|--help) usage; exit 0;; esac
+if [ "$#" -ne 2 ] && { [ "$#" -ne 4 ] || [ "$3" != --remote ]; }; then
+  usage >&2; exit 1
+fi
+rd="$1"; branch="$2"; remote="${4-origin}"
+case "$branch" in ""|-*|+*) die "expected a local branch name";; esac
+[ -d "$rd" ] || die "run directory not found: $rd"
+wt="$(git rev-parse --show-toplevel)" || die "not a git worktree"
+git symbolic-ref -q HEAD >/dev/null || die "cannot push from detached HEAD"
+git check-ref-format "refs/heads/$branch" && git show-ref --verify --quiet "refs/heads/$branch" \
+  || die "local branch does not exist: $branch"
+dirty="$(git status --porcelain --untracked-files=all --ignore-submodules=none)"
+[ -z "$dirty" ] || die "cannot push from a dirty worktree"
+git remote get-url --push -- "$remote" >/dev/null || die "unknown remote: $remote"
+
+push="$(ork_policy push "$wt")"
+case "$push" in
+  never)
+    echo "NEEDS APPROVAL: policy forbids push (push=never)." >&2
+    exit 9
+    ;;
+  ask) ork_need_approval "$rd" push "$branch";;
+  allowed-branches)
+    remote_head="$(git symbolic-ref -q "refs/remotes/$remote/HEAD" || true)"
+    case "$branch" in
+      main|master|HEAD|"${remote_head#"refs/remotes/$remote/"}")
+        ork_need_approval "$rd" push "$branch"
+        ;;
+      *)
+        python3 - "$ORK_BIN_DIR/ork-policy" "$wt" "$branch" <<'PY'
+from fnmatch import fnmatchcase
+import subprocess
+import sys
+
+policy, repo, branch = sys.argv[1:]
+result = subprocess.run([sys.executable, policy, "get", "push_branches", "--repo", repo],
+                        stdout=subprocess.PIPE, text=True)
+if result.returncode:
+    sys.exit(result.returncode)
+# One glob per line (lossless: a glob may itself contain a comma); blank lines are not globs.
+globs = [line for line in result.stdout.splitlines() if line.strip()]
+if not any(fnmatchcase(branch, glob) for glob in globs):
+    print(f"NEEDS APPROVAL: policy forbids push of '{branch}' outside push_branches.", file=sys.stderr)
+    sys.exit(9)
+PY
+        ;;
+    esac
+    ;;
+esac
+
+# Use a full branch ref so a same-named tag cannot affect resolution. Disable implicit tag and mirror pushes.
+log="$rd/ship.log"
+printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$remote" "$branch" >> "$log"
+rc=0
+git -c push.followTags=false -c push.recurseSubmodules=no -c "remote.$remote.mirror=false" \
+  push -u -- "$remote" "refs/heads/$branch" || rc=$?
+printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$remote" "$branch" "$rc" >> "$log"
+exit "$rc"

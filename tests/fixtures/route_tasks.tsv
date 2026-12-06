@@ -1,0 +1,13 @@
+login-flow	wire the login flow into the settings screen	src/auth/login.py
+refresh-tokens	add auth token refresh endpoint	src/api/users.py src/auth/login.py
+risky-words	rotate the production database password	
+docs-token	update the docs for token refresh	
+ui-settings	build the settings page with a modal	src/ui/settings.tsx
+ui-tweak	tweak the button styling colors	src/ui/button.css
+hard-parser	optimize the parser performance	src/core/parser.py
+simple-typo	fix typo in the error codes	src/errors.py
+tests-first	tests-first t0: golden parity fixtures	tests/test_x.py
+medium-config	add config loader for project settings	src/config.py
+medium-report	refactor the usage report generator	src/report.py
+medium-jobs	add pagination to the jobs list	src/jobs.py
+docs-cli	write documentation for the CLI	docs/cli.md

@@ -1,0 +1,47 @@
+# Orkestra conductor policy: how much the conductor may do without asking you first.
+#
+# Copy to ~/.config/orkestra/policy.toml (or point $ORK_POLICY at a file). With no file the values
+# below are the built-in defaults. Values here are YOUR policy: the project's .orkestra/config.md and
+# the ORK_* environment variables can only TIGHTEN them, never loosen them (a looser value is ignored
+# with one note on stderr). Check the effective values with `ork-policy show` and a file with
+# `ork-policy validate`.
+
+# Strictness, least to most restrictive: ask-every-step > plan-approve > auto-local
+#   auto-local      writing dispatches and merges run without approvals (except the never/ask rules below)
+#   plan-approve    the plan needs one recorded approval (ork-approve <run-dir> plan - "<your words>")
+#   ask-every-step  every dispatch needs an approval naming the task id
+autonomy = "plan-approve"
+
+# Pushing: never > ask > allowed-branches (cyclic order shown strictest-first; allowed-branches is the
+# loosest). "never" refuses every push; "ask" needs an approval per branch; "allowed-branches" pushes
+# only branches matching push_branches.
+push = "never"
+
+# Globs (fnmatch) a push may target under push = "allowed-branches". The main branch (main, master,
+# HEAD) never matches, whatever the globs say. Tightening is exact-glob: a stricter source may drop
+# globs, never add them.
+push_branches = []
+
+# Merging into the main branch: never > ask. "ask" needs a recorded merge approval per run.
+merge_main = "ask"
+
+# Most writing dispatches allowed to run at the same time (smaller is stricter, minimum 1).
+# A dispatch beyond this waits up to ORK_WRITER_WAIT seconds (default 600), then reroutes (exit 7).
+max_parallel_writers = 4
+
+# Third-party code (an instrument flagged third_party, e.g. a paid API): off > ask > on.
+#   on    third-party instruments may run freely
+#   ask   a third-party dispatch needs an approval first
+#   off   third-party instruments never run
+third_party_code = "ask"
+
+# Codex plan usage (%) above which ork-codex reroutes (smaller is stricter, 0..100).
+codex_limit_pct = 80
+
+[budget]
+# Paid API spend allowed per run and per rolling day, in USD (smaller is stricter; finite, >= 0).
+paid_usd_per_run = 1.50
+paid_usd_per_day = 5.00
+
+# Expensive model calls allowed per run (smaller is stricter; 0 = none without a user approval).
+expensive_calls_per_run = 3

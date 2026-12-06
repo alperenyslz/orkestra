@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""ork-wake: one bounded digest of a run's state (kiln "wake"), so the conductor resumes from <=40 lines
+instead of re-reading plan, briefs, reviews and logs. Deterministic, no model call.
+
+  ork-wake [<run-dir> | <repo>]     default: the newest run under <cwd repo>/.orkestra/runs
+
+Prints the run, goal, per-task state (brief / result / digest), integration branch + HEAD, verify, review
+position (last_reviewed vs HEAD, last verdict, open blocking count), fix loops, frozen tests, tablet size,
+spend, and a NEXT line (heuristic). Read files only when NEXT or a line points at them.
+"""
+import glob, json, os, re, subprocess, sys
+
+
+def git(path, *a):
+    p = subprocess.run(["git", "-C", path, *a], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def jl(path):
+    rows = []
+    try:
+        for l in open(path):
+            try: rows.append(json.loads(l))
+            except ValueError: pass
+    except OSError:
+        pass
+    return rows
+
+
+def verdict(p):
+    try: txt = open(p, errors="ignore").read()
+    except OSError: return "?", 0
+    v = (re.findall(r"VERDICT:\s*([A-Z_]+)", txt) or ["?"])[-1]
+    blk, on = 0, False
+    for line in txt.splitlines():
+        if re.match(r"^\s*BLOCKING:", line): on = True; continue
+        if re.match(r"^\s*(ADVISORY|VERDICT|TESTS|PREVIOUS):", line): on = False; continue
+        if on and re.match(r"^\s*[-*]\s+\S", line) and not re.match(r"^\s*[-*]\s+none\b", line, re.I): blk += 1
+    return v, blk
+
+
+def accepted_cost(rd, run, bin_):
+    """Tokonomy-style unit economics: paid USD and subscription calls per ACCEPTED task (last result pass/done-unchecked)."""
+    import json as _j, os as _o, subprocess as _s, sys as _sys
+    last, attempts = {}, 0
+    try:
+        for l in open(_o.path.join(rd, "results.jsonl")):
+            try: r = _j.loads(l)
+            except ValueError: continue
+            attempts += 1; last[r.get("task")] = r.get("result")
+    except OSError:
+        return None
+    acc = sum(1 for v in last.values() if v in ("pass", "done-unchecked"))
+    paid = _s.run([_sys.executable, f"{bin_}/ork-usage", "--spent", "--run", run], capture_output=True, text=True).stdout.strip()
+    try: paid = float(paid)
+    except ValueError: paid = 0.0
+    sub = {"codex": 0, "agy": 0}
+    try:
+        for l in open(_o.path.expanduser("~/.config/orkestra/usage.jsonl")):
+            try: u = _j.loads(l)
+            except ValueError: continue
+            if u.get("run") == run and u.get("tool") in ("codex", "agy", "agy-review"):
+                sub["codex" if u["tool"] == "codex" else "agy"] += 1
+    except OSError:
+        pass
+    per = f"${paid / acc:.3f}" if acc else "n/a"
+    return (f"accepted {acc}/{len(last)} tasks in {attempts} attempts; paid ${paid:.3f} = {per} per accepted task; "
+            f"subscription calls: codex {sub['codex']}, agy {sub['agy']} (Claude subagents/conductor not metered)")
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] in (["-h"], ["--help"]): print(__doc__); return 0
+    arg = os.path.abspath(a[0]) if a else os.getcwd()
+    if os.path.basename(os.path.dirname(arg)) == "runs":
+        rd = arg
+    else:
+        common = git(arg, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        root = os.path.dirname(common) if common else arg
+        runs = [d for d in glob.glob(os.path.join(root, ".orkestra", "runs", "*")) if os.path.isdir(d)]
+        if not runs: print("ORK_WAKE no runs"); return 0
+        rd = max(runs, key=os.path.getmtime)
+    run = os.path.basename(rd)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(rd)))
+    base = (open(os.path.join(rd, "base")).read().strip() if os.path.exists(os.path.join(rd, "base")) else "?")
+    L = [f"ORK_WAKE run {run} (base {base})"]
+    goal = ""
+    if os.path.exists(os.path.join(rd, "plan.md")):
+        goal = next((l[2:] for l in open(os.path.join(rd, "plan.md")) if l.startswith("# ")), "").strip()
+    L.append(f"goal: {goal or '(no plan.md: lite run)'}")
+    briefs = sorted(os.path.basename(p)[:-9] for p in glob.glob(os.path.join(rd, "*.brief.md")))
+    last = {}
+    for r in jl(os.path.join(rd, "results.jsonl")): last[r.get("task")] = r
+    failing, pending, parts = [], [], []
+    for t in briefs:
+        r = last.get(t)
+        if not r:
+            pending.append(t); parts.append(f"{t}:pending")
+        else:
+            parts.append(f"{t}:{r['result']}({r.get('tool')},{r.get('lines')}L)")
+            if r["result"] not in ("pass", "done-unchecked"):
+                failing.append((t, r))
+    if not os.path.exists(os.path.join(rd, "results.jsonl")):
+        parts = [" ".join(briefs) + " (no results.jsonl: run from an older kit, state unknown)"] if briefs else []
+        pending, failing = [], []
+    L.append("tasks: " + (" ".join(parts) if parts else "none"))
+    for t, r in failing[:4]:
+        d = r.get("digest") or ""
+        L.append(f"  {t} {r['result']}: " + (f"digest {d}" if d else f"out {r.get('out')}") +
+                 (f" tampered {r['tampered']}" if r.get("tampered") else ""))
+    iwt = os.path.join(root, ".orkestra", "wt", run, "_integration")
+    ihead = git(iwt, "rev-parse", "HEAD") if os.path.isdir(iwt) else ""
+    ibr = git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/orkestra/{run}")
+    L.append(f"integration: {'worktree ' + iwt + ' HEAD ' + ihead[:8] if ihead else ('branch only' if ibr else 'not yet')}")
+    vs = []
+    for p in sorted(glob.glob(os.path.join(rd, "verify.*.json"))):
+        name = os.path.basename(p)[7:-5]
+        try: d = json.load(open(p))
+        except ValueError: continue
+        if name == "baseline":
+            vs.append(f"baseline rc {d.get('rc')}")
+        else:
+            at = "@HEAD" if ihead and name == "_integration" and d.get("head") == ihead else ""
+            vs.append(f"{name}:{d.get('result')}{at}")
+    L.append("verify: " + (", ".join(vs) if vs else "none"))
+    lrp, lrop = os.path.join(rd, "last_reviewed"), os.path.join(rd, "last_review_out")
+    lr = open(lrp).read().strip() if os.path.exists(lrp) else ""
+    lro = open(lrop).read().strip() if os.path.exists(lrop) else ""
+    v, blk = verdict(lro) if lro else ("none", 0)
+    cxp = os.path.join(rd, "codex_reviews.log")
+    cxr = sum(1 for _ in open(cxp)) if os.path.exists(cxp) else 0
+    pos = "none" if not lr else ("HEAD reviewed" if ihead and lr == ihead else f"last {lr[:8]} (HEAD has new commits)")
+    L.append(f"review: {pos}; last {os.path.basename(lro) or '-'} {v}, {blk} blocking; codex reviews {cxr}/2")
+    fixes = sorted(os.path.basename(p)[:-9] for p in glob.glob(os.path.join(rd, "fix*.brief.md")))
+    L.append(f"fix loops: {len(fixes)} ({' '.join(fixes)})" if fixes else "fix loops: 0")
+    if os.path.exists(os.path.join(rd, "frozen.json")):
+        try: L.append(f"frozen tests: {len(json.load(open(os.path.join(rd, 'frozen.json')))['files'])}")
+        except (ValueError, KeyError): pass
+    tab = os.path.join(root, ".orkestra", "tablet.jsonl")
+    if os.path.exists(tab): L.append(f"tablet: {sum(1 for _ in open(tab))} entries")
+    bin_ = os.path.dirname(os.path.realpath(__file__))
+    sp = subprocess.run([sys.executable, f"{bin_}/ork-usage", "--spent", "--run", run], capture_output=True, text=True).stdout.strip()
+    L.append(f"paid spend: ${sp or '?'} (upper bound)")
+    ac = accepted_cost(rd, run, bin_)
+    if ac: L.append("unit cost: " + ac)
+    if os.path.exists(os.path.join(rd, "report.md")):
+        nxt = "report.md written: waiting for the user's merge approval (ork-wt finish)"
+    elif pending:
+        nxt = f"dispatch / wait for: {' '.join(pending)}"
+    elif failing:
+        nxt = f"fix {failing[0][0]} from its digest (owner instrument; second failure: escalate)"
+    elif not ihead:
+        nxt = f"ork-wt integrate {run} " + " ".join(t for t in briefs if not t.startswith("fix"))
+    elif not any(x.startswith("_integration:") and x.endswith("@HEAD") for x in vs):
+        nxt = f"ork-verify check {iwt}"
+    elif lr != ihead:
+        nxt = f"ork-gate {iwt} {base} {rd}"
+    elif v == "CHANGES_REQUESTED" and blk:
+        nxt = f"ork-fixbrief {rd} fix{len(fixes) + 1}" if len(fixes) < 2 else "max 2 fix loops reached: report open items, ask the user"
+    else:
+        nxt = f"ork-report {rd}, then ask the user to merge"
+    L.append("NEXT: " + nxt)
+    print("\n".join(L[:40]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

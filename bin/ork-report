@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""ork-report: draft the run report so the conductor edits instead of writing it (saves Opus output tokens).
+
+  ork-report <run-dir> [--no-model]
+
+1. Collects FACTS deterministically into <run-dir>/report.facts.md: plan goal, task results (results.jsonl),
+   verify results (verify.*.json), gate decisions (gate.log), every review's VERDICT + open BLOCKING items
+   (the last review in full), expensive-call reasons (*_justify.log), user overrides (*_overrides.log),
+   `ork-usage --run`, `ork-usage --spent --run`, `ork-usage --limits`, branch and integration worktree.
+2. A cheap text model (ork-or --task report: Deploy GLM, then OpenRouter free) turns the facts into
+   <run-dir>/report.draft.md (ORK_REPORT_LANG, default Turkish). --no-model, a refusal or a failure: the
+   draft is the facts file itself.
+The conductor checks the draft against the facts, fixes it, adds judgment (risks, what to try), saves report.md.
+Prints: ORK_REPORT {"facts": "...", "draft": "...", "model": true|false}
+"""
+import glob, json, os, re, subprocess, sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+
+
+def sh(*cmd):
+    p = subprocess.run(list(cmd), capture_output=True, text=True)
+    return (p.stdout + (p.stderr if p.returncode else "")).strip()
+
+
+def read(p, limit=4000):
+    try:
+        return open(p, errors="ignore").read()[:limit]
+    except OSError:
+        return ""
+
+
+def review_summary(p):
+    txt = read(p, 20000)
+    verdict = (re.findall(r"VERDICT:\s*([A-Z_]+)", txt) or ["?"])[-1]
+    block, on = [], False
+    for line in txt.splitlines():
+        if re.match(r"^\s*BLOCKING:", line): on = True; continue
+        if re.match(r"^\s*(ADVISORY|VERDICT|TESTS|PREVIOUS):", line): on = False; continue
+        if on and re.match(r"^\s*[-*]\s+\S", line) and not re.search(r"^\s*[-*]\s+none\b", line, re.I):
+            block.append(line.strip())
+    return verdict, block
+
+
+def accepted_cost(rd, run, bin_):
+    """Tokonomy-style unit economics: paid USD and subscription calls per ACCEPTED task (last result pass/done-unchecked)."""
+    import json as _j, os as _o, subprocess as _s, sys as _sys
+    last, attempts = {}, 0
+    try:
+        for l in open(_o.path.join(rd, "results.jsonl")):
+            try: r = _j.loads(l)
+            except ValueError: continue
+            attempts += 1; last[r.get("task")] = r.get("result")
+    except OSError:
+        return None
+    acc = sum(1 for v in last.values() if v in ("pass", "done-unchecked"))
+    paid = _s.run([_sys.executable, f"{bin_}/ork-usage", "--spent", "--run", run], capture_output=True, text=True).stdout.strip()
+    try: paid = float(paid)
+    except ValueError: paid = 0.0
+    sub = {"codex": 0, "agy": 0}
+    try:
+        for l in open(_o.path.expanduser("~/.config/orkestra/usage.jsonl")):
+            try: u = _j.loads(l)
+            except ValueError: continue
+            if u.get("run") == run and u.get("tool") in ("codex", "agy", "agy-review"):
+                sub["codex" if u["tool"] == "codex" else "agy"] += 1
+    except OSError:
+        pass
+    per = f"${paid / acc:.3f}" if acc else "n/a"
+    return (f"accepted {acc}/{len(last)} tasks in {attempts} attempts; paid ${paid:.3f} = {per} per accepted task; "
+            f"subscription calls: codex {sub['codex']}, agy {sub['agy']} (Claude subagents/conductor not metered)")
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] in (["-h"], ["--help"]): print(__doc__); return 0
+    if not a: print(__doc__); return 1
+    rd = os.path.abspath(a[0]); no_model = "--no-model" in a
+    run = os.path.basename(rd)
+    if not os.path.isdir(rd): print(f"ork-report: no run dir {rd}", file=sys.stderr); return 1
+    root = os.path.dirname(os.path.dirname(os.path.dirname(rd)))
+    F = [f"# FACTS for run {run}", ""]
+    plan = read(os.path.join(rd, "plan.md"), 3000)
+    goal = next((l for l in plan.splitlines() if l.startswith("# ")), "")
+    F += ["## Goal", goal or "(no plan.md: lite run)", ""]
+    F += ["## Branch", f"orkestra/{run}  (integration worktree: {root}/.orkestra/wt/{run}/_integration)",
+          f"base: {read(os.path.join(rd, 'base')).strip() or '?'}", ""]
+    F += ["## Task results (results.jsonl)"]
+    for line in read(os.path.join(rd, "results.jsonl"), 20000).splitlines():
+        try:
+            r = json.loads(line)
+            F.append(f"- {r['task']}: {r['tool']} -> {r['result']} ({r['lines']} lines, {r['files']} files)")
+        except (ValueError, KeyError):
+            pass
+    F.append("")
+    F += ["## Verify"]
+    for p in sorted(glob.glob(os.path.join(rd, "verify.*.json"))):
+        try:
+            d = json.load(open(p))
+        except ValueError:
+            continue
+        name = os.path.basename(p)[7:-5]
+        if name == "baseline":
+            F.append(f"- baseline: rc {d.get('rc')} ({len(d.get('failures', []))} pre-existing failure lines)")
+        else:
+            F.append(f"- {name}: {d.get('result')} (new failures: {len(d.get('new', []))}, pre-existing: {d.get('preexisting', 0)})"
+                     + "".join(f"\n  - {x}" for x in d.get("new", [])[:5]))
+    F.append("")
+    F += ["## Review gate (gate.log)"]
+    for line in read(os.path.join(rd, "gate.log"), 8000).splitlines():
+        try:
+            g = json.loads(line); F.append(f"- {g['decision']}: {g['lines']} lines, {g['reason']}")
+        except (ValueError, KeyError):
+            pass
+    F.append("")
+    F += ["## Reviews"]
+    revs = sorted(glob.glob(os.path.join(rd, "review*.md")) + glob.glob(os.path.join(rd, "gate-*.md")), key=os.path.getmtime)
+    for p in revs:
+        v, b = review_summary(p)
+        F.append(f"- {os.path.basename(p)}: VERDICT {v}, {len(b)} blocking")
+    if revs:
+        v, b = review_summary(revs[-1])
+        F += [f"Last review ({os.path.basename(revs[-1])}) open BLOCKING items:"] + (b or ["- none"])
+    F.append("")
+    F += ["## Expensive calls and reasons"]
+    for p in sorted(glob.glob(os.path.join(rd, "*_justify.log"))):
+        F += [f"- {os.path.basename(p)}: {l}" for l in read(p).splitlines() if l.strip()]
+    F += ["", "## User-approved overrides"]
+    for p in sorted(glob.glob(os.path.join(rd, "*_overrides.log"))):
+        F += [f"- {os.path.basename(p)}: {l}" for l in read(p).splitlines() if l.strip()]
+    F += ["", "## Usage (ork-usage --run)", "```", sh("python3", f"{BIN}/ork-usage", "--run", run), "```",
+          f"Paid spend upper bound (USD): {sh('python3', f'{BIN}/ork-usage', '--spent', '--run', run)}",
+          "", "## Codex plan limits now", sh("python3", f"{BIN}/ork-usage", "--limits"), ""]
+    ac = accepted_cost(rd, run, BIN)
+    if ac: F += ["## Unit cost (per accepted task)", ac, ""]
+    facts = os.path.join(rd, "report.facts.md")
+    open(facts, "w").write("\n".join(F))
+    draft = os.path.join(rd, "report.draft.md")
+    used_model = False
+    if not no_model:
+        p = subprocess.run(["python3", f"{BIN}/ork-or", "gen", "--task", "report", "--in", facts, "--out", draft,
+                            "--max-tokens", "6000"], capture_output=True, text=True)
+        used_model = p.returncode == 0 and os.path.exists(draft) and os.path.getsize(draft) > 0
+    if not used_model:
+        open(draft, "w").write(open(facts).read())
+    print("ORK_REPORT " + json.dumps({"facts": facts, "draft": draft, "model": used_model}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

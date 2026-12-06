@@ -1,0 +1,13 @@
+# Local state, never published
+.orkestra/runs/
+.orkestra/wt/
+vendor/
+backups/
+backup-*/
+staging*/
+*.bak-*
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# ork-ui: Antigravity instrument (agy headless; also Gemini CLI or Antigravity IDE handoff). Used for UI work AND its share of general/backend coding.
+#   ork-ui run <worktree> <brief.md> <out.md>
+# Picks ORK_UI=agy|gemini|antigravity, else auto: agy, then Antigravity IDE handoff. (gemini only if ORK_UI=gemini)
+# Exit: 0 done, 1 failed, 3 handed off to Antigravity (wait for user), 4 no UI instrument,
+#   8 brief has no runnable "## Acceptance check" command (ORK_ACCEPT=0 = knowingly unchecked).
+#   ork-ui models   list usable agy model ids
+#   ork-ui review <worktree> <base-branch> <out.md> [--full] [--dry-run]
+#     read-only agy review (cheap cross-provider reviewer for diffs too small for Codex, or when Codex is limited).
+#     Incremental like ork-codex: covers git diff <run-dir>/last_reviewed...HEAD after the first review, then
+#     records HEAD there. Model: under ORK_SMALL_DIFF (150) lines gemini-pro-orchestrator-neon, else gemini-4-neon-high
+#     (ORK_AGY_MODEL overrides). Worktree must be clean; any file agy writes is discarded afterwards.
+#     Exit: 0 done / nothing new, 1 failed (or agy moved HEAD), 4 no agy.
+#   Any *-xhigh agy model (run or review) needs ORK_AGY_JUSTIFY="<reason>" (exit 2 without; logged to <run-dir>/agy_justify.log).
+#   ork-ui accounts   list agy accounts (Google plans): busy, calls in the last 5h, cooling minutes
+# Env: ORK_AGY_MODEL (default gemini-pro-orchestrator-neon), ORK_AGY_SANDBOX (default 1 = sandboxed; 0 = off), ORK_GEMINI_MODEL (optional), ORK_UI_TIMEOUT (seconds, default 1800)
+#   ORK_AGY_ACCOUNT=auto (default: the pool decides) | a | <name>. Pool (registry `pool`, env ORK_AGY_POOL=auto|off; default off): off = account a
+#   unless one is named; auto = least busy, then fewest calls in 5h. Only with pool auto: on a quota/sign-in failure that
+#   changed nothing, the account cools ORK_AGY_COOL_MIN (60) minutes and the call retries once on another account.
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+
+# agy model choice (conductor picks per subtask, see ROUTING.md "Model choice"):
+#   ORK_AGY_MODEL default gemini-pro-orchestrator-neon. `ork-ui models` lists usable ids.
+AGY_RETIRING='argon|gemini-3\.8-flash|gpt-oss'   # leaving Antigravity on 2026-11-30
+agy_models() {  # cached `agy models` output (24h), retiring ones removed
+  local c="$ORK_CONF/agy_models.txt"
+  if [ ! -s "$c" ] || [ -z "$(find "$c" -mmin -1440 2>/dev/null)" ]; then
+    command -v agy >/dev/null && agy models 2>/dev/null > "$c.tmp" && [ -s "$c.tmp" ] && mv "$c.tmp" "$c"
+    rm -f "$c.tmp"
+  fi
+  [ -s "$c" ] && grep -v -E "$AGY_RETIRING" "$c"
+}
+# agy_gate <model> <run-dir> <dry:0|1> <worktree> : xhigh needs a justification and an available expensive call.
+agy_gate() {
+  case "$1" in *xhigh*) ;; *) return 0;; esac
+  if [ -z "${ORK_AGY_JUSTIFY:-}" ]; then
+    echo "ork-ui: REFUSED (exit 2): agy model '$1' is the expensive tier (xhigh)." >&2
+    echo "  use -high or the default; to proceed: ORK_AGY_JUSTIFY=\"<one-line reason, e.g. second attempt: what failed>\"" >&2
+    exit 2
+  fi
+  local quota
+  quota="$(ork_policy expensive_calls_per_run "$4")"
+  ORK_QUOTA_PRECHECK=1 ORK_EXPENSIVE_PER_RUN="$quota" ork_expensive_quota "$2" "$4"
+}
+# agy_reserve <model> <run-dir> <dry:0|1> <worktree> : after the writer slot is held, re-check the quota and log the pick atomically.
+agy_reserve() {
+  case "$1" in *xhigh*) ;; *) return 0;; esac
+  [ "$3" = 1 ] || ork_expensive_reserve "$2" "$4" "$2/agy_justify.log" "$(printf '%s\t%s\t%s' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$ORK_AGY_JUSTIFY")"
+}
+# agy accounts: "a" = $HOME; extra = $ORK_CONF/accounts/agy/<name>/ (legacy $ORK_CONF/agy-<name>/ still found).
+# Create one: _ork_accounts.py agy add <name>. Auto-switching only when the pool is auto (registry `pool` / ORK_AGY_POOL).
+ACCT_PY="$ORK_SELF_DIR/_ork_accounts.py"
+AGY_SWITCH_RE='RESOURCE_EXHAUSTED|quota|rate.?limit|usage limit|too many requests|(^|[^0-9])429([^0-9]|$)|not (signed|logged) in|please (sign|log) ?in|login required|unauthori[sz]ed'
+AGY_ACCT=""; AGY_HOME=""; AGY_BUSY=""
+agy_acct() { ORK_CONF="$ORK_CONF" python3 "$ACCT_PY" agy "$@"; }
+agy_use() {  # agy_use [skip] : pick an account (ORK_AGY_ACCOUNT), mark it busy for this process
+  local line; line="$(agy_acct pick "${ORK_AGY_ACCOUNT:-auto}" "${1:-}")" || return 1
+  [ -n "$AGY_BUSY" ] && rm -f "$AGY_BUSY"
+  AGY_ACCT="${line%%$'\t'*}"; AGY_HOME="${line#*$'\t'}"
+  local bd="$ORK_CONF/accounts/agy/.state/busy"; mkdir -p "$bd"; AGY_BUSY="$bd/$AGY_ACCT.$$"; : > "$AGY_BUSY"
+  agy_keychain
+}
+# agy_keychain : extra accounts run with a fake HOME, where macOS finds no keychain and shows a
+#   "keychain cannot be found to store Antigravity" dialog on every agy call. Give each extra account its
+#   own keychain under its fake HOME (password kept in the real login keychain, service
+#   orkestra-agy-keychain) and unlock it before the call. Never touches the real keychain search list.
+agy_keychain() {
+  [ "$AGY_HOME" = "$HOME" ] && return 0
+  command -v security >/dev/null || return 0
+  local kc="$AGY_HOME/Library/Keychains/login.keychain-db" pw
+  if ! pw="$(security find-generic-password -s orkestra-agy-keychain -a "$AGY_ACCT" -w 2>/dev/null)"; then
+    [ -f "$kc" ] && return 0
+    pw="$(openssl rand -hex 24)" || return 0
+    security add-generic-password -s orkestra-agy-keychain -a "$AGY_ACCT" -w "$pw" >/dev/null 2>&1 || return 0
+  fi
+  if [ ! -f "$kc" ]; then
+    mkdir -p "${kc%/*}"
+    HOME="$AGY_HOME" security create-keychain -p "$pw" "$kc" >/dev/null 2>&1 || return 0
+    HOME="$AGY_HOME" security set-keychain-settings "$kc" >/dev/null 2>&1
+  fi
+  HOME="$AGY_HOME" security default-keychain -s "$kc" >/dev/null 2>&1
+  HOME="$AGY_HOME" security unlock-keychain -p "$pw" "$kc" >/dev/null 2>&1 || true
+}
+trap '[ -z "$AGY_BUSY" ] || rm -f "$AGY_BUSY"' EXIT
+# agy_call <wt> <h0> <log> args... : run agy as the picked account. One retry on another account after a
+#   quota/sign-in failure that left the worktree untouched. AGY_ACCT = account of the final call.
+agy_pool_auto() {  # pool auto? (registry `pool`, env ORK_AGY_POOL overrides); off = never retry on another account
+  case "${ORK_AGY_POOL:-}" in auto) return 0;; off) return 1;; esac
+  ORK_CONF="$ORK_CONF" python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import _ork_accounts as a; sys.exit(0 if a.pool_mode("agy") == "auto" else 1)' "$(dirname "$ACCT_PY")"
+}
+agy_call() {
+  local wt="$1" h0="$2" log="$3" first st0; shift 3
+  st0="$(git -C "$wt" status --porcelain)"
+  agy_use || die "no agy account: $(agy_acct pick "${ORK_AGY_ACCOUNT:-auto}" 2>&1 >/dev/null)"
+  if (cd "$wt" && HOME="$AGY_HOME" agy "$@" </dev/null >"$log" 2>&1); then return 0; fi
+  [ "${ORK_AGY_ACCOUNT:-auto}" = auto ] || return 1
+  agy_pool_auto || return 1
+  grep -q -i -E "$AGY_SWITCH_RE" "$log" || return 1
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$h0" ] && [ "$(git -C "$wt" status --porcelain)" = "$st0" ] || return 1
+  first="$AGY_ACCT"; agy_acct cool "$first" "${ORK_AGY_COOL_MIN:-60}"
+  agy_use "$first" || return 1
+  mv "$log" "${log%.log}.$first.log"
+  echo "agy: account $first hit a quota/sign-in limit (cooling ${ORK_AGY_COOL_MIN:-60} min); retrying on account $AGY_ACCT" >&2
+  (cd "$wt" && HOME="$AGY_HOME" agy "$@" </dev/null >"$log" 2>&1) && return 0
+  grep -q -i -E "$AGY_SWITCH_RE" "$log" && agy_acct cool "$AGY_ACCT" "${ORK_AGY_COOL_MIN:-60}" \
+    && echo "agy: every account hit a quota/sign-in limit; route this task elsewhere (ork-route) or wait" >&2
+  return 1
+}
+if [ "${1:-}" = models ]; then agy_models; exit; fi
+if [ "${1:-}" = accounts ]; then
+  printf 'account\tbusy\tcalls_5h\tcooling_min\thome\n'; agy_acct list | awk -F'\t' '{print $1"\t"$3"\t"$4"\t"$5"\t"$2}'; exit
+fi
+case "${1:-}" in -h|--help|help) sed -n '2,18p' "$0"; exit 0;; esac
+
+if [ "${1:-}" = review ]; then
+  shift; pos=(); full=0; dry="${ORK_UI_DRY_RUN:-0}"
+  for a in "$@"; do case "$a" in --full) full=1;; --dry-run) dry=1;; *) pos+=("$a");; esac; done
+  wt="${pos[0]:-}"; base="${pos[1]:-}"; out="${pos[2]:-}"
+  [ -d "$wt" ] && [ -n "$base" ] && [ -n "$out" ] || { sed -n '2,18p' "$0"; exit 1; }
+  wt="$(cd "$wt" && pwd)"
+  mkdir -p "$(dirname "$out")"; out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
+  log="${out%.md}.log"; run="$(ork_run_from_path "$out")"; rd="$(ork_run_dir "$out")"; mkdir -p "$rd"
+  if [ "${ORK_UI:-}" = gemini ]; then
+    echo "ork-ui: review is agy-only; the Gemini CLI backend has no review mode (use agy or another reviewer)" >&2; exit 4
+  fi
+  ork_review_range "$wt" "$base" "$rd" "$full"
+  if [ "$REV_KIND" = none ]; then echo "ork-ui review: nothing new since last review (HEAD $REV_HEAD); no agy call"; exit 0; fi
+  if [ -z "${ORK_AGY_MODEL:-}" ]; then
+    if [ "$REV_LINES" -lt "$ORK_SMALL_DIFF" ]; then ORK_AGY_MODEL=gemini-pro-orchestrator-neon; else ORK_AGY_MODEL=gemini-4-neon-high; fi
+  fi
+  agy_gate "$ORK_AGY_MODEL" "$rd" "$dry" "$wt"
+  echo "agy review scope: $REV_KIND, git diff $REV_RANGE, $REV_LINES changed lines, model $ORK_AGY_MODEL" >&2
+  [ "$REV_LINES" -lt 30 ] && echo "note: under ~30 lines the conductor may review it itself (then: ork-codex mark $wt $rd)" >&2
+  if [ "$dry" = 1 ]; then
+    echo "DRY RUN (no agy call, no state written): agy review model=$ORK_AGY_MODEL tier=subscription-limited scope=$REV_KIND git diff $REV_RANGE ($REV_LINES lines)"
+    exit 0
+  fi
+  command -v agy >/dev/null || { echo "no agy: review it yourself or use ork-builder in review mode" >&2; exit 4; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || die "worktree not clean: $wt (commit first; review needs a clean tree)"
+  agy_reserve "$ORK_AGY_MODEL" "$rd" "$dry" "$wt"  # review holds no writer slot: reserve once the call is certain
+  scope="Review the changes on the current branch against '$base': run git diff $REV_RANGE (read surrounding code where needed)."
+  [ "$REV_KIND" = incremental ] && scope="This is a RE-REVIEW. Everything up to commit $REV_FROM was already reviewed. Review ONLY: git diff $REV_RANGE (read surrounding code only where the new diff needs it)."
+  prompt="$(ork_review_prompt "$scope" "$rd" "$REV_KIND")"
+  gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"
+  to="${ORK_UI_TIMEOUT:-1800}"
+  args=(--print "$prompt" --dangerously-skip-permissions --add-dir "$wt" --print-timeout "${to}s" --sandbox --model "$ORK_AGY_MODEL")
+  start=$(date +%s); status=ok
+  if ! agy_call "$wt" "$REV_HEAD" "$log" "${args[@]}"; then status=fail; fi
+  tail -n 80 "$log" > "$out"
+  if [ "$(git -C "$wt" rev-parse HEAD)" != "$REV_HEAD" ]; then
+    status=fail; printf '\nORKESTRA: agy moved HEAD during a read-only review (%s -> %s). Inspect before continuing.\n' "$REV_HEAD" "$(git -C "$wt" rev-parse HEAD)" >> "$out"
+  elif [ -n "$(git -C "$wt" status --porcelain)" ]; then
+    git -C "$wt" checkout -- . && git -C "$wt" clean -fdq
+    printf '\nORKESTRA: agy wrote files during a read-only review; they were discarded.\n' >> "$out"
+  fi
+  ork_log_usage agy-review "$ORK_AGY_MODEL" "$run" $(( $(date +%s) - start )) "$status" "$AGY_ACCT"
+  [ "$status" = ok ] && ork_review_done "$rd" "$REV_HEAD" "$out"
+  echo "agy review [account $AGY_ACCT]: $status -> $out"
+  [ "$status" = ok ]; exit
+fi
+[ "${1:-}" = run ] && [ -d "${2:-}" ] && [ -f "${3:-}" ] && [ -n "${4:-}" ] || { sed -n '2,18p' "$0"; exit 1; }
+wt="$(cd "$2" && pwd)"; brief="$3"; out="$4"
+mkdir -p "$(dirname "$out")"; out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
+log="${out%.md}.log"; run="$(ork_run_from_path "$out")"; rd="$(ork_run_dir "$out")"
+task="$(basename "${out%.out.md}")"; task="${task%.md}"
+autonomy="$(ork_policy autonomy "$wt")"
+ORK_AUTONOMY="$autonomy" ork_dispatch_gate "$rd" "$task"
+ork_require_accept "$brief"
+ORK_AGY_MODEL="${ORK_AGY_MODEL:-gemini-pro-orchestrator-neon}"
+if echo "$ORK_AGY_MODEL" | grep -q -E "$AGY_RETIRING"; then
+  die "agy model '$ORK_AGY_MODEL' is being retired (2026-11-30); pick another: ork-ui models"
+fi
+if known="$(agy_models)" && [ -n "$known" ] && ! printf '%s\n' "$known" | cut -f1 | grep -qxF "$ORK_AGY_MODEL"; then
+  die "unknown agy model '$ORK_AGY_MODEL'. available: $(printf '%s\n' "$known" | cut -f1 | tr '\n' ' ')"
+fi
+
+find_antigravity() {
+  command -v antigravity 2>/dev/null && return
+  for p in "/Applications/Antigravity.app" "$HOME/Applications/Antigravity.app"; do
+    [ -d "$p" ] && { echo "open -a $p"; return; }
+  done
+  return 1
+}
+
+pick="${ORK_UI:-}"
+if [ -z "$pick" ]; then
+  if command -v agy >/dev/null; then pick=agy
+  elif find_antigravity >/dev/null; then pick=antigravity
+  else echo "no UI instrument (agy or Antigravity); fall back to codex" >&2; exit 4; fi
+fi
+
+start=$(date +%s); status=ok; h0="$(git -C "$wt" rev-parse HEAD)"
+case "$pick" in
+  agy|gemini|antigravity) ;;
+  *) die "unknown ORK_UI: $pick";;
+esac
+case "$pick" in
+  agy)
+    agy_gate "$ORK_AGY_MODEL" "$rd" 0 "$wt"
+    # slot after the expensive gate: a refused call never waits for one
+    ORK_MAX_WRITERS="$(ork_policy max_parallel_writers "$wt")" ork_writer_slot_acquire "$pick" "$wt"
+    agy_reserve "$ORK_AGY_MODEL" "$rd" 0 "$wt"
+    prompt="$(ork_brief_text "$brief")$ORK_FOOTER"
+    gitdir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)"
+    to="${ORK_UI_TIMEOUT:-1800}"
+    # print mode, no interactive prompts; work stays in the worktree (+ git dir for commits)
+    args=(--print "$prompt" --dangerously-skip-permissions --add-dir "$wt" --add-dir "$gitdir" --print-timeout "${to}s")
+    # terminal restrictions ON by default; ORK_AGY_SANDBOX=0 turns them off
+    [ "${ORK_AGY_SANDBOX:-1}" = 1 ] && args+=(--sandbox)
+    [ -n "${ORK_AGY_MODEL:-}" ] && args+=(--model "$ORK_AGY_MODEL")
+    if ! agy_call "$wt" "$h0" "$log" "${args[@]}"; then status=fail; fi
+    ork_writer_slot_release
+    tail -n 80 "$log" > "$out"
+    ork_log_usage agy "${ORK_AGY_MODEL:-default}" "$run" $(( $(date +%s) - start )) "$status" "$AGY_ACCT"
+    echo "agy [account $AGY_ACCT]: $status -> $out"; git -C "$wt" status --short | head -30
+    ork_task_result agy "$wt" "$h0" "$brief" "$out" "$status"
+    [ "$status" = ok ]
+    ;;
+  gemini)
+    ORK_MAX_WRITERS="$(ork_policy max_parallel_writers "$wt")" ork_writer_slot_acquire "$pick" "$wt"
+    prompt="$(ork_brief_text "$brief")$ORK_FOOTER"
+    args=(-p "$prompt")
+    if ork_help_has --approval-mode gemini; then args+=(--approval-mode yolo); else args+=(--yolo); fi
+    [ -n "${ORK_GEMINI_MODEL:-}" ] && args+=(-m "$ORK_GEMINI_MODEL")
+    to="${ORK_UI_TIMEOUT:-1800}"; tbin=""
+    command -v timeout >/dev/null && tbin="timeout $to"; command -v gtimeout >/dev/null && tbin="gtimeout $to"
+    if ! (cd "$wt" && $tbin gemini "${args[@]}" </dev/null >"$log" 2>&1); then status=fail; fi
+    ork_writer_slot_release
+    tail -n 80 "$log" > "$out"
+    ork_log_usage gemini "${ORK_GEMINI_MODEL:-default}" "$run" $(( $(date +%s) - start )) "$status"
+    echo "gemini: $status -> $out"; git -C "$wt" status --short | head -30
+    ork_task_result gemini "$wt" "$h0" "$brief" "$out" "$status"
+    [ "$status" = ok ]
+    ;;
+  antigravity)
+    ORK_MAX_WRITERS="$(ork_policy max_parallel_writers "$wt")" ork_writer_slot_acquire "$pick" "$wt"
+    { ork_brief_text "$brief"; printf '%s\n' "$ORK_FOOTER"
+      printf '\nWhen finished, write your final message into ORKESTRA_RESULT.md in this folder.\n'; } > "$wt/ORKESTRA_TASK.md"
+    grep -qxF "ORKESTRA_RESULT.md" "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)/info/exclude" 2>/dev/null \
+      || echo "ORKESTRA_RESULT.md" >> "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+    opener="$(find_antigravity)" || die "Antigravity not found"
+    $opener "$wt" >/dev/null 2>&1 || true
+    ork_writer_slot_release
+    ork_log_usage antigravity handoff "$run" 0 handoff
+    cat <<EOF
+HANDOFF: Antigravity opened at $wt
+User: in Antigravity's agent panel, say "ORKESTRA_TASK.md dosyasındaki görevi yap". Then tell the conductor "bitti".
+Result will be read from: $wt/ORKESTRA_RESULT.md
+EOF
+    exit 3
+    ;;
+esac

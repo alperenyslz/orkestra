@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# ork-run: one entrypoint for every instrument in the registry (examples/instruments.example.toml).
+#
+#   ork-run <instrument> run    <worktree> <brief.md> <out.md>
+#   ork-run <instrument> review <worktree> <base-branch> <out.md>
+#   ork-run --list                                    same as: ork-registry list
+#
+# The instrument is read with `ork-registry get <name>`; its kind decides how it runs:
+#   builtin         call bin/<command> with the same args. ORK_RUN_MODEL / ORK_RUN_EFFORT / ORK_RUN_JUSTIFY
+#                   are exported under the instrument's model_env / effort_env / justify_env, plus any
+#                   `env = { K = "v" }` table the registry carries (read raw via ork-registry, may be absent).
+#   cli             generic CLI wrapped by the registry's `run` / `review` template, rendered with the
+#                   shell-quoted placeholders {worktree} {brief} {prompt_file} {out} {model} {effort} {base}.
+#                   The brief text (run) or the review prompt (review) goes to <run-dir>/<task>.prompt.md.
+#   claude-code-proxy, openai-api, anthropic-api    call bin/ork-ds with ORK_DS_INSTRUMENT=<name>
+#                   (these are API-backed Claude Code runners; needs the "code" role).
+#   claude-agent    cannot start from a shell: dispatch it via the Agent tool (exit 4).
+#   kind builtin/cli never commit for you: commits=false leaves the worktree changes uncommitted for
+#   the conductor (ork-wt commit).
+#
+# Env: ORK_RUN_MODEL, ORK_RUN_EFFORT (default: the instrument's models.default / efforts.default),
+#   ORK_RUN_JUSTIFY. An expensive pick (`ork-registry expensive <name> <model> <effort>`) needs the reason:
+#   exit 2 without it; with it the reason is logged to <run-dir>/run_justify.log.
+# Exit: 0 ok / nothing to review, 1 failed or bad usage, 2 expensive pick without ORK_RUN_JUSTIFY,
+#   4 the instrument cannot run here (Claude Agent, its CLI binary or its review template is missing;
+#   an UNAVAILABLE: line says so), 7 reroute, 8 brief has no runnable "## Acceptance check"
+#   (ORK_ACCEPT=0 = unchecked), 9 needs a recorded approval.
+set -euo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+BIN="$(cd "$ORK_SELF_DIR" && pwd)"
+REG="$BIN/ork-registry"
+
+usage() { cat <<'EOF'
+ork-run: run any registry instrument the same way (see examples/instruments.example.toml)
+
+  ork-run <instrument> run    <worktree> <brief.md> <out.md>
+  ork-run <instrument> review <worktree> <base-branch> <out.md>
+  ork-run --list                                 same as: ork-registry list
+  ork-run --help
+
+  builtin            call bin/<command> (same args); ORK_RUN_MODEL/EFFORT/JUSTIFY -> *_env from the registry
+  cli                registry run/review templates; placeholders {worktree} {brief} {prompt_file} {out}
+                     {model} {effort} {base}, each value shell-quoted
+  claude-code-proxy / openai-api / anthropic-api      call bin/ork-ds with ORK_DS_INSTRUMENT=<instrument>
+  claude-agent       not runnable from a shell: dispatch via the Agent tool (exit 4)
+
+Env: ORK_RUN_MODEL, ORK_RUN_EFFORT, ORK_RUN_JUSTIFY (expensive picks need the reason: exit 2 without).
+Exit: 0 ok, 1 failed or bad usage, 2 expensive pick without ORK_RUN_JUSTIFY, 4 instrument cannot run
+  here (Claude Agent; CLI binary or review template missing: an UNAVAILABLE: line says so), 7 reroute,
+  8 brief has no runnable "## Acceptance check" (ORK_ACCEPT=0 = knowingly unchecked),
+  9 needs a recorded approval.
+EOF
+}
+
+# shquote <value> : one shell word (printf %q)
+shquote() { printf '%q' "$1"; }
+
+# valid_var <name> : a shell identifier (registry env names are not validated by t1)
+valid_var() { case "$1" in ""|[0-9]*|*[!A-Za-z0-9_]*) return 1;; esac; }
+
+# kv_get <"k=v,k2=v2"> <key> : value of key in a one-line dict printed by `ork-registry get`
+kv_get() {
+  local parts seg
+  IFS=',' read -r -a parts <<<"$1" || true
+  for seg in "${parts[@]}"; do
+    case "$seg" in
+      "$2="*) printf '%s' "${seg#*=}"; return 0;;
+    esac
+  done
+  return 0
+}
+
+# first_cmd_word <template> : first word that is not a VAR=value assignment and not a {placeholder}
+first_cmd_word() {
+  local IFS=' ' w
+  set -f; set -- $1; set +f
+  for w in "$@"; do
+    case "$w" in
+      *=*|"{"*) continue;;
+    esac
+    printf '%s' "$w"; return 0
+  done
+  return 0
+}
+
+# render <template> <placeholder> <value>... : replace each {placeholder} with its shell-quoted value.
+# Values are quoted, so a worktree path with spaces/&/quotes stays one shell word inside `bash -c`.
+RENDER_PASUB=0
+if shopt -s patsub_replacement 2>/dev/null; then RENDER_PASUB=1; fi
+render() {
+  local t="$1" k v; shift
+  while [ $# -ge 2 ]; do
+    k="$1"; v="$(shquote "$2")"; shift 2
+    if [ "$RENDER_PASUB" = 1 ]; then v="${v//\\/\\\\}"; v="${v//&/\\&}"; fi
+    t="${t//"$k"/$v}"
+  done
+  printf '%s' "$t"
+}
+
+# unavailable_exit <instrument> <tool> <model> <reason> : record it (ork-route skips it 24h) and exit 4
+unavailable_exit() {
+  printf '{"ts":"%s","epoch":%s,"tool":"%s","model":"%s","reason":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$2" "$3" "$4" >> "$ORK_CONF/unavailable.jsonl"
+  echo "UNAVAILABLE: $1/$3 looks unusable ($4); ork-route skips it for 24h (ork-route --clear-unavailable to undo)"
+  exit 4
+}
+
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+case "${1:-}" in
+  -h|--help|help) usage; exit 0;;
+  --list) exec "$REG" list;;
+esac
+
+name="$1"
+mode="${2:-}"
+case "$mode" in run|review) ;; *) usage >&2; exit 1;; esac
+shift 2 || true
+[ $# -eq 3 ] && [ -n "${1:-}" ] && [ -n "${3:-}" ] || { usage >&2; exit 1; }
+wt="$1"; target="$2"; out="$3"
+[ -d "$wt" ] || { echo "ork-run: worktree not found: $wt" >&2; exit 1; }
+git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 || { echo "ork-run: not a git worktree: $wt" >&2; exit 1; }
+wt="$(cd "$wt" && pwd)"
+if [ "$mode" = run ]; then
+  [ -f "$target" ] || { echo "ork-run: brief not found: $target" >&2; exit 1; }
+  # absolute: the template runs with the worktree as its cwd
+  target="$(cd "$(dirname "$target")" && pwd)/$(basename "$target")"
+  brief="$target"; base=""
+else
+  brief=""; base="$target"
+fi
+mkdir -p "$(dirname "$out")"; out="$(cd "$(dirname "$out")" && pwd)/$(basename "$out")"
+rd="$(ork_run_dir "$out")"
+task="$(basename "${out%.out.md}")"; task="${task%.md}"
+
+dispatch_gate() {
+  [ "$mode" = run ] || return 0
+  local autonomy
+  autonomy="$(ork_policy autonomy "$wt")"
+  ORK_AUTONOMY="$autonomy" ork_dispatch_gate "$rd" "$task"
+}
+
+# writer_slot : take the writer slot (run mode), THEN reserve a pending expensive pick (re-check + log under one lock),
+# so a pick that waits for a slot, or never gets one (exit 7), consumes no expensive-call quota
+writer_slot() {
+  local writers
+  if [ "$mode" = run ]; then
+    writers="$(ork_policy max_parallel_writers "$wt")"
+    ORK_MAX_WRITERS="$writers" ork_writer_slot_acquire "$tool" "$wt"
+    # the marker reaches only the builtin delegations launched below (held_env), never a cli template
+  fi
+  commit_expensive_pick
+}
+
+# held_env : one slot per dispatch: our own builtin children (ork-ds, ...) verify this live marker (owned by us)
+# and take no second slot. Used as `held_env cmd...`; no other command ever sees ORK_WRITER_SLOT_HELD.
+held_env() {
+  if [ -n "${ORK_WRITER_SLOT:-}" ]; then ORK_WRITER_SLOT_HELD="$ORK_WRITER_SLOT" "$@"; else "$@"; fi
+}
+
+expensive_quota() {
+  local quota
+  quota="$(ork_policy expensive_calls_per_run "$wt")"
+  ORK_QUOTA_PRECHECK=1 ORK_EXPENSIVE_PER_RUN="$quota" ork_expensive_quota "$rd" "$wt"
+}
+
+# --- instrument (t1's ork-registry owns the TOML; ork-run never parses it) ---------------------------------
+# one `ork-registry get <name>` dump, read field by field (key<TAB>value, extra keys included)
+dump="$("$REG" get "$name" 2>&1)" || die "$dump"
+field() { printf '%s\n' "$dump" | awk -F'\t' -v k="$1" '$1==k{sub(/^[^\t]*\t/,""); print; exit}'; }
+kind="$(field kind)"
+tool="$(field tools)"; tool="${tool%%,*}"; [ -n "$tool" ] || tool="$name"
+timeout_s="$(field timeout)"; case "$timeout_s" in ""|*[!0-9]*) timeout_s=1800;; esac
+commits="$(field commits)"
+def_model="$(kv_get "$(field models)" default)"
+def_effort="$(kv_get "$(field efforts)" default)"
+model="${ORK_RUN_MODEL:-$def_model}"; effort="${ORK_RUN_EFFORT:-$def_effort}"
+label="${model:-default}"; [ -n "$effort" ] && label="${model:-default}/$effort"
+
+# policy third_party_code for every instrument flagged third_party (any kind, builtin ork-or included); ork-ds
+# applies the same gate itself for its own instruments (it also treats a missing deepseek entry as third party)
+ork_third_party_gate "$name" "$(field third_party)" "$wt" "$rd"
+
+record_expensive_pick() {
+  if [ -z "${1:-}" ]; then
+    echo "ork-run: REFUSED (exit 2): $name $label is an expensive pick (cost/plan limits)." >&2
+    echo "  default is ${def_model:-?}${def_effort:+/}${def_effort}. To proceed anyway: ORK_RUN_JUSTIFY=\"<one-line reason>\" ork-run $name $mode ..." >&2
+    exit 2
+  fi
+  expensive_quota  # precheck now (before any waiting); the reservation + log line happen in commit_expensive_pick
+  PENDING_PICK="$(printf '%s\t%s\t%s\t%s' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$label" "$1")"
+}
+PENDING_PICK=""
+commit_expensive_pick() {
+  [ -n "$PENDING_PICK" ] || return 0
+  local line="$PENDING_PICK"; PENDING_PICK=""
+  ork_expensive_reserve "$rd" "$wt" "$rd/run_justify.log" "$line"
+}
+
+# --- builtin: hand the call to its own script; only translate the generic env knobs -------------------------
+if [ "$kind" = builtin ]; then
+  script="$(field command)"
+  [ -n "$script" ] || die "instrument '$name' (kind builtin) has no command"
+  for pair in "model_env:${ORK_RUN_MODEL:-}" "effort_env:${ORK_RUN_EFFORT:-}" "justify_env:${ORK_RUN_JUSTIFY:-}"; do
+    var="$(field "${pair%%:*}")"; val="${pair#*:}"
+    if [ -n "$val" ] && valid_var "$var"; then export "$var=$val"; fi
+  done
+  # extra env table (`env = {ORK_UI = "gemini"}`): raw field, t1 may not know it -> "" or "-"
+  env_raw="$(field env)"
+  if [ -n "$env_raw" ] && [ "$env_raw" != "-" ]; then
+    set -f; oifs="$IFS"; IFS=','
+    for pair in $env_raw; do
+      case "$pair" in *=*) valid_var "${pair%%=*}" && export "$pair";; esac
+    done
+    IFS="$oifs"; set +f
+  fi
+  spath="$script"; case "$script" in */*) ;; *) spath="$BIN/$script";; esac
+  case "$(basename "$script")" in
+    ork-or)
+      # ork-or has its own interface (gen --in/--out), no worktree and no review mode
+      [ "$mode" = run ] || { echo "ork-run: instrument '$name' (ork-or) has no review mode" >&2; exit 4; }
+      # repo policy comes from the supplied worktree (ork-or only sees <repo>/.orkestra/runs/ paths): cheap_text: off
+      # refuses (ORK_OR_FORCE=1 overrides, user's OK only); deepseek: off keeps the brief away from Deploy (OpenRouter only)
+      if [ "$(ork_cfg "$wt" cheap_text)" = off ] && [ "${ORK_OR_FORCE:-0}" != 1 ]; then
+        echo "REROUTE policy: '$name' (ork-or) refused: this repo's .orkestra/config.md says 'cheap_text: off'" >&2
+        exit 7
+      fi
+      orargs=(gen --task generic --in "$target" --out "$out" --run "$(ork_run_from_path "$out")")
+      [ "$(ork_cfg "$wt" deepseek)" != off ] || orargs+=(--provider openrouter)
+      [ -z "${ORK_RUN_MODEL:-}" ] || orargs+=(--model "$ORK_RUN_MODEL")
+      set -- "${orargs[@]}";;
+    *) set -- "$mode" "$wt" "$target" "$out";;
+  esac
+  echo "ork-run: $name (builtin: $script) $mode" >&2
+  # These two wrappers already own the gates and the writer slot for their dispatch.
+  if [ "$spath" -ef "$BIN/ork-codex" ] || [ "$spath" -ef "$BIN/ork-ui" ]; then
+    exec "$spath" "$@"
+  fi
+  dispatch_gate
+  if [ "$spath" -ef "$BIN/ork-ds" ]; then
+    if [ "${ORK_DS_MODEL:-deepseek-flash}" = deepseek-v4-pro ]; then
+      if [ "$mode" = review ]; then
+        ork_review_range "$wt" "$base" "$rd" 0
+        if [ "$REV_KIND" != none ]; then
+          label="$ORK_DS_MODEL"
+          if [ "${ORK_DS_DRY_RUN:-0}" = 1 ]; then expensive_quota
+          else record_expensive_pick "${ORK_DS_JUSTIFY:-}"; fi
+        fi
+      else
+        expensive_quota  # ork-ds records the justification for a writing call.
+      fi
+    fi
+    writer_slot
+  else
+    model_var="$(field model_env)"; effort_var="$(field effort_env)"; justify_var="$(field justify_env)"
+    if valid_var "$model_var"; then model="${!model_var:-$model}"; fi
+    if valid_var "$effort_var"; then effort="${!effort_var:-$effort}"; fi
+    reason="${ORK_RUN_JUSTIFY:-}"
+    if valid_var "$justify_var"; then reason="${!justify_var:-$reason}"; fi
+    if "$REG" expensive "$name" "$model" "$effort" >/dev/null 2>&1; then
+      label="${model:-default}${effort:+/$effort}"
+      record_expensive_pick "$reason"
+    fi
+    writer_slot
+  fi
+  if [ "$spath" -ef "$BIN/ork-ds" ]; then held_env "$spath" "$@"; else "$spath" "$@"; fi  # marker only for ork-ds
+  [ "$mode" != run ] || ork_writer_slot_release
+  exit 0
+fi
+
+# --- Claude Agent instruments run inside the conductor's Agent tool, not from a shell ----------------------
+if [ "$kind" = claude-agent ]; then
+  echo "ork-run: dispatch $name via the Agent tool (Claude Code conductor) or pick another instrument" >&2
+  exit 4
+fi
+
+# --- API-backed Claude Code (claude-code-proxy / openai-api / anthropic-api): ork-ds knows how -----------------
+case "$kind" in
+  claude-code-proxy|openai-api|anthropic-api)
+    # writing work needs the "code" role; reviews are read-only and may come from any of them
+    if [ "$mode" = run ]; then
+      case ",$(field roles)," in
+        *,code,*) ;;
+        *) echo "ork-run: instrument '$name' (kind $kind) has no 'code' role; it cannot run work" >&2; exit 4;;
+      esac
+    fi
+    # translate the generic knobs to ork-ds's own (it reads ORK_DS_MODEL / ORK_DS_JUSTIFY)
+    [ -z "${ORK_RUN_MODEL:-}" ] || export ORK_DS_MODEL="$ORK_RUN_MODEL"
+    [ -z "${ORK_RUN_JUSTIFY:-}" ] || export ORK_DS_JUSTIFY="$ORK_RUN_JUSTIFY"
+    dispatch_gate
+    if "$REG" expensive "$name" "${ORK_DS_MODEL:-$def_model}" "" >/dev/null 2>&1; then
+      if [ "$mode" = review ]; then
+        ork_review_range "$wt" "$base" "$rd" 0
+        [ "$REV_KIND" = none ] || expensive_quota
+      else
+        expensive_quota
+      fi
+    fi
+    writer_slot
+    ORK_DS_INSTRUMENT="$name" held_env "$BIN/ork-ds" "$mode" "$wt" "$target" "$out"
+    [ "$mode" != run ] || ork_writer_slot_release
+    exit 0
+    ;;
+esac
+
+[ "$kind" = cli ] || die "instrument '$name' has kind '$kind'; ork-run cannot run it"
+# a third-party CLI never sees a repository that says "deepseek: off" (ORK_DS_FORCE=1 overrides, user's OK only)
+if [ "$(field third_party)" = true ] && [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+  echo "REROUTE policy: '$name' is third_party and this repo's .orkestra/config.md says 'deepseek: off'; route to a non-third-party instrument" >&2
+  exit 7
+fi
+echo "ork-run: $name (cli) $mode" >&2
+
+# --- cli: registry templates, prompt file, expensive gate --------------------------------------------------
+tmpl="$(field "$mode")"
+if [ -z "$tmpl" ]; then
+  echo "ork-run: instrument '$name' (kind cli) has no '$mode' template in the registry" >&2
+  echo "UNAVAILABLE: $name/$mode looks unusable (no '$mode' template); ork-route skips it for 24h (ork-route --clear-unavailable to undo)"
+  exit 4
+fi
+dispatch_gate
+
+# a template whose command is not on PATH cannot run at all: say so up front (exit 4)
+word="$(first_cmd_word "$tmpl")"
+if [ -n "$word" ]; then
+  case "$word" in
+    */*) [ -x "$word" ] || unavailable_exit "$name" "$tool" "${model:-default}" "command not found: $word";;
+    *) command -v "$word" >/dev/null 2>&1 || unavailable_exit "$name" "$tool" "${model:-default}" "command not found: $word";;
+  esac
+fi
+
+run="$(ork_run_from_path "$out")"
+log="${out%.md}.log"
+prompt_file="$rd/$task.prompt.md"
+unset ORK_WRITER_SLOT_HELD  # a cli template (and whatever it starts) must take its own slots
+
+if [ "$mode" = run ]; then
+  ork_require_accept "$brief"
+  if "$REG" expensive "$name" "$model" "$effort" >/dev/null 2>&1; then
+    record_expensive_pick "${ORK_RUN_JUSTIFY:-}"
+  fi
+  writer_slot
+  footer="$ORK_FOOTER"
+  if [ "$commits" = false ]; then
+    footer="${ORK_FOOTER/Commit your work: git add -A \&\& git commit -m \"<short message>\". If the commit fails (sandbox), leave the changes uncommitted./Do NOT run git commit; leave changes uncommitted (the conductor commits).}"
+  fi
+  { ork_brief_text "$brief"; printf '%s\n' "$footer"; } > "$prompt_file"
+  rendered="$(render "$tmpl" '{worktree}' "$wt" '{brief}' "$brief" '{prompt_file}' "$prompt_file" \
+    '{out}' "$out" '{model}' "$model" '{effort}' "$effort" '{base}' "$base")"
+  h0="$(git -C "$wt" rev-parse HEAD)"
+else
+  ork_review_range "$wt" "$base" "$rd" 0
+  if [ "$REV_KIND" = none ]; then
+    echo "ork-run review: nothing new since last review (HEAD $REV_HEAD); no $name call"
+    exit 0
+  fi
+  echo "$name review scope: $REV_KIND, git diff $REV_RANGE, $REV_LINES changed lines, model $label" >&2
+  [ "$REV_LINES" -lt 30 ] && echo "note: under ~30 lines the conductor may review it itself (then: ork-codex mark $wt $rd)" >&2
+  [ -z "$(git -C "$wt" status --porcelain)" ] || die "worktree not clean: $wt (commit first; review needs a clean tree)"
+  if "$REG" expensive "$name" "$model" "$effort" >/dev/null 2>&1; then
+    record_expensive_pick "${ORK_RUN_JUSTIFY:-}"
+    commit_expensive_pick
+  fi
+  scope="Review the changes on the current branch against '$base': run git diff $REV_RANGE (read surrounding code where needed)."
+  [ "$REV_KIND" = incremental ] && scope="This is a RE-REVIEW. Everything up to commit $REV_FROM was already reviewed. Review ONLY: git diff $REV_RANGE (read surrounding code only where the new diff needs it)."
+  printf '%s\n' "$(ork_review_prompt "$scope" "$rd" "$REV_KIND")" > "$prompt_file"
+  # incremental reviews cover REV_FROM...HEAD, so {base} is where this review starts
+  rendered="$(render "$tmpl" '{worktree}' "$wt" '{brief}' "$brief" '{prompt_file}' "$prompt_file" \
+    '{out}' "$out" '{model}' "$model" '{effort}' "$effort" '{base}' "$REV_FROM")"
+fi
+
+tbin=""; command -v timeout >/dev/null && tbin="timeout $timeout_s"; command -v gtimeout >/dev/null && tbin="gtimeout $timeout_s"
+rm -f "$out"
+start=$(date +%s); status=ok
+if ! ( cd "$wt" && $tbin bash -c "$rendered" ) >"$log" 2>&1; then status=fail; fi
+[ "$mode" != run ] || ork_writer_slot_release
+# the template may write the report itself (`--out {out}`); otherwise the log tail is the report
+[ -s "$out" ] || tail -n 80 "$log" > "$out"
+echo "$name $mode: $status -> $out" >&2
+
+if [ "$mode" = run ]; then
+  ork_log_usage "$tool" "$label" "$run" $(( $(date +%s) - start )) "$status"
+  git -C "$wt" status --short | head -30
+  # commits=false: the conductor commits (ork-wt commit); ork_task_result reads both, committed or not
+  ork_task_result "$tool" "$wt" "$h0" "$brief" "$out" "$status" || true
+  [ "$status" = ok ]; exit
+fi
+
+ork_log_usage "$tool" "$label" "$run" $(( $(date +%s) - start )) "$status"
+if [ "$(git -C "$wt" rev-parse HEAD)" != "$REV_HEAD" ]; then
+  status=fail
+  printf '\nORKESTRA: the reviewer moved HEAD during a read-only review (%s -> %s). Inspect before continuing.\n' \
+    "$REV_HEAD" "$(git -C "$wt" rev-parse HEAD)" >> "$out"
+else
+  # the report, log and prompt live in the run dir: never discard those with the reviewer's files
+  rel=""; case "$rd/" in "$wt"/*) rel="${rd#"$wt"/}";; esac
+  dirty="$(git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null || true)"
+  [ -n "$rel" ] && dirty="$(printf '%s\n' "$dirty" | grep -v -F -- "$rel" || true)"
+  if [ -n "$(printf '%s' "$dirty" | tr -d '[:space:]')" ]; then
+    # restore index AND worktree to the reviewed commit (staged edits survive a plain checkout/clean)
+    git -C "$wt" reset -q --hard "$REV_HEAD" 2>/dev/null || true
+    if [ -n "$rel" ]; then git -C "$wt" clean -fdq -e "$rel" 2>/dev/null || true
+    else git -C "$wt" clean -fdq 2>/dev/null || true; fi
+    printf '\nORKESTRA: the reviewer wrote files during a read-only review; they were discarded.\n' >> "$out"
+    dirty="$(git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null || true)"
+    [ -n "$rel" ] && dirty="$(printf '%s\n' "$dirty" | grep -v -F -- "$rel" || true)"
+    if [ -n "$(printf '%s' "$dirty" | tr -d '[:space:]')" ]; then
+      status=fail
+      printf '\nORKESTRA: the worktree is still not clean after cleanup; the review is not recorded. Inspect %s.\n' "$wt" >> "$out"
+    fi
+  fi
+fi
+[ "$status" = ok ] && ork_review_done "$rd" "$REV_HEAD" "$out"
+echo "$name review: $status -> $out"
+[ "$status" = ok ]

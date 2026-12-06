@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""ork-verify: run the project's verify command and judge it against a baseline.
+
+  ork-verify baseline <worktree>   run verify on the untouched base (first task worktree, right after
+                                   `ork-wt new`, before any agent runs); store <run-dir>/verify.baseline.*
+  ork-verify check <worktree>      run verify; compare failures with the baseline
+  ork-verify show <worktree>       print the stored baseline summary
+
+Result line (always printed, the conductor reads only this):
+  ORK_VERIFY {"result":"pass|fail|fail-preexisting","rc":..,"new":[..],"preexisting":N,"log":".."}
+  pass              verify exited 0
+  fail              verify failed and at least one failure line is not in the baseline   (exit 1)
+  fail-preexisting  verify failed, but every failure line was already in the baseline    (exit 0)
+  tests-tampered    a frozen acceptance test (ork-freeze) was changed or deleted          (exit 1)
+  No baseline: any failure is "fail".
+
+Failure lines = output lines that look like failures (fail/error/panic/assert/exception/✗), normalized
+(ANSI, durations, hex ids, worktree paths removed). A heuristic: when in doubt it reports "fail".
+
+Verify command: $ORK_VERIFY_CMD, else the `verify:` line of the main repo's .orkestra/config.md.
+Run dir: the worktree's .orkestra/runs/<run> (worktree path .orkestra/wt/<run>/<task>), or --run-dir <dir>.
+Each check is saved to <run-dir>/verify.<task>.json with the HEAD it ran at (ork-gate reads it).
+Env: ORK_VERIFY_TIMEOUT seconds (default 1800).
+"""
+import json, os, re, subprocess, sys
+
+def die(msg, code=1):
+    print(f"ork-verify: {msg}", file=sys.stderr); sys.exit(code)
+
+def git(wt, *a):
+    return subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True).stdout.strip()
+
+def main_root(wt):
+    common = git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common: die(f"not a git worktree: {wt}")
+    return os.path.dirname(common)
+
+def run_dir(wt, override):
+    if override: return override
+    m = re.search(r"^(.*)/\.orkestra/wt/([^/]+)/[^/]+/?$", wt)
+    if not m: die("cannot tell the run from the worktree path; pass --run-dir <.orkestra/runs/<run>>")
+    return f"{m.group(1)}/.orkestra/runs/{m.group(2)}"
+
+def verify_cmd(wt):
+    c = os.environ.get("ORK_VERIFY_CMD", "").strip()
+    if c: return c
+    cfg = os.path.join(main_root(wt), ".orkestra", "config.md")
+    try:
+        for line in open(cfg):
+            if line.startswith("verify:"):
+                v = line.split(":", 1)[1].strip()
+                if v and not v.startswith("<"): return v
+    except OSError:
+        pass
+    die("no verify command (set `verify:` in .orkestra/config.md or ORK_VERIFY_CMD)")
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+LOOKS_FAIL = re.compile(r"fail|error|panic|assert|exception|✗|✘|traceback", re.I)
+ZERO = re.compile(r"\b0\s+(failed|failures|failing|errors?)\b|\bno errors?\b|\b(failed|errors?):?\s+0\b", re.I)
+NOISE = [(re.compile(r"\b\d+(\.\d+)?\s*(ms|s|sec|seconds|m)\b"), "<t>"),
+         (re.compile(r"\b0x[0-9a-f]+\b", re.I), "<hex>"),
+         (re.compile(r"\b[0-9a-f]{7,40}\b"), "<sha>"),
+         (re.compile(r"\d{4}-\d\d-\d\d[T ][\d:.]+Z?"), "<ts>"),
+         (re.compile(r"\s+"), " ")]
+
+def signatures(text, wt):
+    out = []
+    for raw in text.splitlines():
+        line = ANSI.sub("", raw).replace(wt, "<wt>")
+        line = re.sub(r"/[^ :]*/\.orkestra/wt/[^/ ]+/[^/ ]+", "<wt>", line)
+        if not LOOKS_FAIL.search(line) or ZERO.search(line): continue
+        for rx, rep in NOISE: line = rx.sub(rep, line)
+        line = line.strip()
+        if line and line not in out: out.append(line)
+    return out
+
+def run_verify(wt, cmd, log):
+    to = int(os.environ.get("ORK_VERIFY_TIMEOUT", "1800"))
+    try:
+        p = subprocess.run(["bash", "-c", cmd], cwd=wt, capture_output=True, text=True, timeout=to)
+        text, rc = p.stdout + p.stderr, p.returncode
+    except subprocess.TimeoutExpired as e:
+        so = e.stdout or ""
+        text = so.decode(errors="ignore") if isinstance(so, bytes) else so
+        text += f"\nork-verify: TIMEOUT after {to}s\n"; rc = 124
+    open(log, "w").write(text)
+    return rc, text
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"): print(__doc__); return 0
+    rd_override = None
+    if "--run-dir" in args:
+        i = args.index("--run-dir"); rd_override = args[i + 1]; del args[i:i + 2]
+    if len(args) != 2 or args[0] not in ("baseline", "check", "show"): print(__doc__); return 1
+    mode, wt = args[0], os.path.abspath(args[1])
+    if not os.path.isdir(wt): die(f"no such worktree: {wt}")
+    rd = run_dir(wt, rd_override); os.makedirs(rd, exist_ok=True)
+    base_json = os.path.join(rd, "verify.baseline.json")
+    if mode == "show":
+        print(open(base_json).read() if os.path.exists(base_json) else "no baseline"); return 0
+    cmd = verify_cmd(wt)
+    if mode == "baseline":
+        log = os.path.join(rd, "verify.baseline.log")
+        rc, text = run_verify(wt, cmd, log)
+        sig = signatures(text, wt) if rc != 0 else []
+        json.dump({"rc": rc, "head": git(wt, "rev-parse", "HEAD"), "cmd": cmd, "failures": sig}, open(base_json, "w"), indent=1)
+        state = "clean" if rc == 0 else f"already failing ({len(sig)} failure lines recorded)"
+        print(f'ORK_VERIFY_BASELINE {json.dumps({"rc": rc, "state": state, "log": log})}')
+        return 0
+    task = os.path.basename(wt.rstrip("/"))
+    log = os.path.join(rd, f"verify.{task}.log")
+    rc, text = run_verify(wt, cmd, log)
+    if rc == 0:
+        res = {"result": "pass", "rc": 0, "new": [], "preexisting": 0, "log": log}
+    else:
+        base = json.load(open(base_json)) if os.path.exists(base_json) else None
+        sig = signatures(text, wt)
+        known = set(base["failures"]) if base and base.get("rc", 0) != 0 else set()
+        new = [s for s in sig if s not in known]
+        pre = len(sig) - len(new)
+        if base and base.get("rc", 0) != 0 and sig and not new:
+            res = {"result": "fail-preexisting", "rc": rc, "new": [], "preexisting": pre, "log": log}
+        else:
+            if not sig: new = text.strip().splitlines()[-5:]
+            res = {"result": "fail", "rc": rc, "new": new[:30], "preexisting": pre, "log": log}
+            if not base: res["note"] = "no baseline"
+    if os.path.exists(os.path.join(rd, "frozen.json")) and os.environ.get("ORK_ALLOW_TEST_EDIT") != "1":
+        fz = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "ork-freeze"),
+                             "check", wt, rd], capture_output=True, text=True)
+        if fz.returncode == 3:
+            try:
+                res["tampered"] = json.loads(fz.stdout.split(" ", 1)[1])["tampered"]
+            except (ValueError, IndexError, KeyError):
+                res["tampered"] = ["?"]
+            res["result"] = "tests-tampered"
+    res["head"] = git(wt, "rev-parse", "HEAD")
+    json.dump(res, open(os.path.join(rd, f"verify.{task}.json"), "w"), ensure_ascii=False)
+    print("ORK_VERIFY " + json.dumps(res, ensure_ascii=False))
+    return 1 if res["result"] in ("fail", "tests-tampered") else 0
+
+if __name__ == "__main__":
+    sys.exit(main())

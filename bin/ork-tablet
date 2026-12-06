@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""ork-tablet: a small, capped project memory of defects, decisions and constraints (kiln "tablet").
+Lives in <repo>/.orkestra/tablet.jsonl (git-excluded, survives runs). Costs no Opus tokens to keep:
+review defects are added automatically by ork-fixbrief; scripts put the index into every brief.
+
+  ork-tablet add <defect|decision|constraint|pitfall> "<text>" [--source <file>] [--run <id>] [--repo <path>]
+  ork-tablet index [--max 12] [--repo <path>]      lines for briefs: "- [T3 defect x2] text"
+  ork-tablet list [--kind K] [--repo <path>]
+  ork-tablet rm <id> [--repo <path>]
+
+- Same text again (normalized: case, digits, line numbers, spacing) bumps "hits" instead of a new entry.
+- Capped at ORK_TABLET_MAX (40): decisions/constraints are kept first, then defects by hits and recency.
+- Index order: decisions, constraints, then defects/pitfalls by hits; texts are cut to 160 chars.
+Record a decision or constraint the user states with `add` (one line). Never put secrets here: briefs carry it
+to third-party models.
+"""
+import json, os, re, subprocess, sys, time
+
+MAX = int(os.environ.get("ORK_TABLET_MAX", "40"))
+KINDS = ("decision", "constraint", "defect", "pitfall")
+SECRET = re.compile(r"sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|xox[baprs]-")
+
+
+def repo_root(path):
+    p = subprocess.run(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       capture_output=True, text=True)
+    return os.path.dirname(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
+
+
+def norm(t):
+    t = re.sub(r":\d+(-\d+)?", "", t.lower())
+    t = re.sub(r"\d+", "#", t)
+    t = re.sub(r"[^\w#]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()[:100]
+
+
+def load(path):
+    out = []
+    try:
+        for line in open(path):
+            try: out.append(json.loads(line))
+            except ValueError: pass
+    except OSError:
+        pass
+    return out
+
+
+def save(path, rows):
+    keep = [r for r in rows if r["kind"] in ("decision", "constraint")]
+    rest = sorted((r for r in rows if r["kind"] not in ("decision", "constraint")),
+                  key=lambda r: (r.get("hits", 1), r.get("ts", "")), reverse=True)
+    rows = (keep + rest)[:MAX]
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        for r in rows: f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def exclude(root):
+    ex = os.path.join(root, ".git", "info", "exclude")
+    try:
+        lines = open(ex).read().splitlines() if os.path.exists(ex) else []
+        if ".orkestra/tablet.jsonl" not in lines:
+            os.makedirs(os.path.dirname(ex), exist_ok=True)
+            with open(ex, "a") as f: f.write(".orkestra/tablet.jsonl\n")
+    except OSError:
+        pass
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"): print(__doc__); return 0
+    opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
+    root = repo_root(opt("--repo", os.getcwd()))
+    if not root: print("ork-tablet: not in a git repo (use --repo)", file=sys.stderr); return 1
+    path = os.path.join(root, ".orkestra", "tablet.jsonl")
+    rows = load(path)
+    cmd = a[0]
+    if cmd == "add":
+        if len(a) < 3 or a[1] not in KINDS: print(__doc__); return 1
+        text = re.sub(r"\s+", " ", a[2]).strip()[:300]
+        if SECRET.search(text): print("ork-tablet: refused, looks like a secret", file=sys.stderr); return 1
+        k = norm(text)
+        for r in rows:
+            if r["kind"] == a[1] and norm(r["text"]) == k:
+                r["hits"] = r.get("hits", 1) + 1; r["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                break
+        else:
+            nid = 1 + max([int(r["id"][1:]) for r in rows if re.match(r"T\d+$", r.get("id", ""))] or [0])
+            rows.append({"id": f"T{nid}", "kind": a[1], "text": text, "hits": 1, "source": opt("--source", ""),
+                         "run": opt("--run", ""), "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        os.makedirs(os.path.dirname(path), exist_ok=True); exclude(root); save(path, rows)
+        return 0
+    if cmd == "rm":
+        save(path, [r for r in rows if r["id"] != a[1]]); return 0
+    if cmd == "list":
+        for r in rows:
+            if not opt("--kind") or r["kind"] == opt("--kind"):
+                print(f"{r['id']}\t{r['kind']}\tx{r.get('hits', 1)}\t{r['text']}")
+        return 0
+    if cmd == "index":
+        order = {"decision": 0, "constraint": 1, "defect": 2, "pitfall": 2}
+        rows.sort(key=lambda r: (order.get(r["kind"], 3), -r.get("hits", 1)))
+        for r in rows[:int(opt("--max", "12"))]:
+            t = r["text"] if len(r["text"]) <= 160 else r["text"][:157] + "..."
+            print(f"- [{r['id']} {r['kind']}{' x' + str(r['hits']) if r.get('hits', 1) > 1 else ''}] {t}")
+        return 0
+    print(__doc__); return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

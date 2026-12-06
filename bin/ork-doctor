@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+# ork-doctor [--cached] [--json] [--report] : health check for orkestra.
+#
+# Loops over `ork-registry list` (enabled and disabled) and, for every instrument, reports its kind,
+# whether the binary it drives is on PATH (builtin: the underlying CLI; cli: the first word of `run`),
+# the API key state for api kinds (present/missing + backend, never the value), the account count
+# (bin/_ork_accounts.py) and the pool mode. The core section, the policy section and the live pings
+# (deepseek api, deploy, openrouter; only when that instrument is enabled) are kept.
+#
+#   --cached   print the 24h cache ($ORK_CONF/doctor.txt) when it is fresh
+#   --json     machine-readable summary (no live pings)
+#   --report   the same text, safe for a GitHub issue: home paths -> "~", no keys, no account names
+#
+# Exit: 0 ok, 2 bad usage.
+set -uo pipefail
+# ORK_SELF_DIR: the kit's bin/ even when this command runs through a symlink (install.sh links bin/ork-* only)
+_ork_s="$0"; while [ -L "$_ork_s" ]; do _ork_d="$(cd "$(dirname "$_ork_s")" && pwd)"; _ork_s="$(readlink "$_ork_s")"; case "$_ork_s" in /*) ;; *) _ork_s="$_ork_d/$_ork_s";; esac; done
+ORK_SELF_DIR="$(cd "$(dirname "$_ork_s")" && pwd)"
+. "$ORK_SELF_DIR/_ork_common.sh"
+export ORK_CONF ORK_HOME
+DIR="$ORK_SELF_DIR"
+cache="$ORK_CONF/doctor.txt"
+
+usage() {
+  printf '%s\n' \
+    "usage: ork-doctor [--cached] [--json] [--report]" \
+    "  --cached   print the 24h cache when fresh" \
+    "  --json     machine-readable summary (no live pings)" \
+    "  --report   same text, safe for a GitHub issue (home paths -> ~, no keys, no account names)"
+}
+
+mode=text
+cached_flag=0
+for arg in "$@"; do
+  case "$arg" in
+    --cached) cached_flag=1 ;;
+    --json) mode=json ;;
+    --report) mode=report ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'ork-doctor: unknown argument %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$cached_flag" = 1 ] && [ "$mode" = text ] && [ -f "$cache" ] \
+   && [ -n "$(find "$cache" -mmin -1440 2>/dev/null)" ]; then
+  cat "$cache"; exit 0
+fi
+
+python3 - "$mode" "$DIR" <<'PY'
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+MODE = sys.argv[1]              # text | report | json
+BIN = sys.argv[2]
+HOME = os.path.expanduser("~")
+CONF = os.environ.get("ORK_CONF") or os.path.join(HOME, ".config", "orkestra")
+ORK_HOME = os.environ.get("ORK_HOME") or os.path.join(HOME, ".orkestra")
+
+sys.path.insert(0, BIN)
+
+REG = os.path.join(BIN, "ork-registry")
+SECRET = os.path.join(BIN, "ork-secret")
+POLICY = os.path.join(BIN, "ork-policy")
+ORK_DS = os.path.join(BIN, "ork-ds")
+ORK_OR = os.path.join(BIN, "ork-or")
+
+# Kinds that talk to an HTTP API and therefore need a key (ork-secret state <service>).
+API_KINDS = ("openai-api", "anthropic-api", "claude-code-proxy")
+
+
+def run(argv, timeout=30, env=None):
+    """subprocess.run that never raises; None when it cannot start or times out."""
+    try:
+        return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=timeout,
+                              env=None if env is None else dict(env))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def which(binary):
+    return shutil.which(binary, path=os.environ.get("PATH")) if binary else None
+
+
+# --- core ---------------------------------------------------------------------------------------
+def core_section():
+    git_version = ""
+    r = run(["git", "--version"])
+    if r is not None and r.returncode == 0:
+        parts = r.stdout.split()
+        git_version = parts[2] if len(parts) > 2 else r.stdout.strip()
+    python_version = ""
+    r = run(["python3", "-V"])
+    if r is not None and r.returncode == 0:
+        text = (r.stdout or r.stderr).strip()
+        python_version = text.split()[1] if len(text.split()) > 1 else text
+    return {"git": git_version, "python3": python_version,
+            "timeout": bool(which("timeout") or which("gtimeout"))}
+
+
+# --- policy -------------------------------------------------------------------------------------
+def policy_section():
+    repo = ""
+    r = run(["git", "rev-parse", "--show-toplevel"])
+    if r is not None and r.returncode == 0:
+        repo = r.stdout.strip()
+    argv = [sys.executable, POLICY, "show"] + (["--repo", repo] if repo else [])
+    r = run(argv)
+    if r is None or r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip() if r is not None else ""
+        return {"valid": False, "values": {}, "error": detail or "ork-policy show failed"}
+    values = {}
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0]:
+            values[parts[0]] = {"value": parts[1], "source": parts[2]}
+    return {"valid": True, "values": values, "error": ""}
+
+
+# --- registry -----------------------------------------------------------------------------------
+def registry_source():
+    r = run([sys.executable, REG, "path"])
+    return r.stdout.strip() if r is not None and r.returncode == 0 else ""
+
+
+def registry_rows():
+    """Rows from `ork-registry list` (enabled and disabled), plus an error string."""
+    r = run([sys.executable, REG, "list"])
+    if r is None or r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip() if r is not None else ""
+        return [], detail or "ork-registry list failed"
+    rows = []
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        while len(parts) < 5:
+            parts.append("")
+        rows.append({"name": parts[0], "kind": parts[1], "family": parts[2],
+                     "tier": parts[3], "enabled": parts[4].strip().lower() != "false"})
+    return rows, ""
+
+
+def instrument_fields(name):
+    r = run([sys.executable, REG, "get", name])
+    fields = {}
+    if r is not None and r.returncode == 0:
+        for line in r.stdout.splitlines():
+            key, sep, value = line.partition("\t")
+            if sep:
+                fields[key] = value
+    return fields
+
+
+def env_map(raw):
+    env = {}
+    for part in (raw or "").split(","):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            env[key.strip()] = value.strip()
+    return env
+
+
+def binaries_for(name, kind, fields):
+    """(primary binary, optional binaries) the instrument drives; "" for HTTP-only kinds."""
+    explicit = fields.get("binary", "").strip()
+    if explicit:
+        return explicit, []
+    if kind == "cli":
+        template = fields.get("run", "").strip()
+        return (template.split()[0] if template else ""), []
+    if kind in ("claude-agent", "claude-code-proxy"):
+        return "claude", []
+    if kind in API_KINDS:
+        return "", []
+    if kind != "builtin":
+        return "", []
+    command = os.path.basename(fields.get("command", "").strip())
+    ui = env_map(fields.get("env", "")).get("ORK_UI", "")
+    if command == "ork-ui":
+        return (ui or (name if name in ("agy", "gemini") else "agy")), []
+    if command == "ork-ds":
+        return "claude", ["litellm"]
+    if command == "ork-or":
+        return "python3", []
+    if command == "ork-codex":
+        return "codex", []
+    stripped = command[4:] if command.startswith("ork-") else command
+    return (stripped or name), []
+
+
+def loopback(url):
+    """True for an http(s) loopback URL (keyless local endpoint); same check as ork-setup and ork-ds."""
+    import _ork_setup
+    return _ork_setup.is_loopback_url(url)
+
+
+def key_state(name, kind, fields):
+    """None for non-API kinds, else {service, state, backend}; never the value."""
+    if kind not in API_KINDS:
+        return None
+    service = fields.get("secret_service", "").strip() or "orkestra-" + name
+    # the runner reads the configured environment variable first: so does the doctor (value never read into output)
+    var = fields.get("secret", "").strip()
+    if var and os.environ.get(var):
+        return {"service": service, "state": "present", "backend": "env"}
+    if not var and loopback(fields.get("base_url", "")):
+        return {"service": service, "state": "present", "backend": "keyless"}
+    r = run([sys.executable, SECRET, "state", service])
+    present = r is not None and r.returncode == 0 and r.stdout.startswith("present")
+    backend = ""
+    if present:
+        parts = r.stdout.strip().split("\t")
+        backend = parts[1] if len(parts) > 1 else ""
+    return {"service": service, "state": "present" if present else "missing",
+            "backend": backend or None}
+
+
+def account_info(name):
+    try:
+        import _ork_accounts as accounts
+        return len(accounts.accounts(name)), accounts.pool_mode(name)
+    except Exception:
+        return 0, "?"
+
+
+def instrument_record(row):
+    fields = instrument_fields(row["name"])
+    binary, optional = binaries_for(row["name"], row["kind"], fields)
+    path = which(binary)
+    key = key_state(row["name"], row["kind"], fields)
+    count, pool = account_info(row["name"])
+    good = row["enabled"]
+    if binary:
+        good = good and bool(path)
+    elif key is not None:
+        good = good and key["state"] == "present"
+    return {
+        "name": row["name"],
+        "label": fields.get("label") or row["name"],
+        "kind": row["kind"],
+        "family": row["family"],
+        "tier": row["tier"],
+        "enabled": row["enabled"],
+        "binary": binary or None,
+        "binary_path": path,
+        "binary_present": bool(path),
+        "optional_binaries": [{"name": extra, "present": bool(which(extra))}
+                              for extra in optional],
+        "key": key,
+        "accounts": count,
+        "pool": pool,
+        "status": "ok" if good else "warn",
+    }
+
+
+# --- live pings (only when the instrument is enabled) -------------------------------------------
+def ping_lines(instruments):
+    enabled = dict((inst["name"], inst["enabled"]) for inst in instruments)
+    lines = []
+    if enabled.get("deepseek"):
+        r = run([ORK_DS, "ping"], timeout=40)
+        if r is not None:
+            lines.extend("  " + line for line in r.stdout.splitlines())
+            if r.returncode != 0:
+                tail = (r.stderr or "").strip().splitlines()
+                lines.append("  [--]   " + (tail[-1] if tail else "ork-ds ping failed"))
+    if enabled.get("ork-or"):
+        r = run([sys.executable, ORK_OR, "key"], timeout=60,
+                env=dict(os.environ, ORK_OR_PING="1"))
+        if r is not None:
+            lines.extend("  " + line for line in r.stdout.splitlines())
+            if r.returncode != 0:
+                tail = (r.stderr or "").strip().splitlines()
+                lines.append("  [--]   " + (tail[-1] if tail else "ork-or key check failed"))
+    return lines
+
+
+def build_summary(live):
+    rows, registry_error = registry_rows()
+    instruments = [instrument_record(row) for row in rows]
+    summary = {
+        "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "registry": registry_source(),
+        "registry_error": registry_error,
+        "core": core_section(),
+        "policy": policy_section(),
+        "instruments": instruments,
+    }
+    if live:
+        summary["pings"] = ping_lines(instruments)
+    return summary
+
+
+# --- rendering ----------------------------------------------------------------------------------
+def ok_line(message):
+    return "  [ok]   " + message
+
+
+def no_line(message):
+    return "  [--]   " + message
+
+
+def instrument_text(inst):
+    parts = ["kind %s" % inst["kind"]]
+    if inst["binary"]:
+        parts.append("bin %s: %s" % (inst["binary"], inst["binary_path"] or "missing"))
+    for extra in inst["optional_binaries"]:
+        parts.append("%s: %s (optional)" % (extra["name"], "ok" if extra["present"] else "missing"))
+    if inst["key"] is not None:
+        if inst["key"]["state"] == "present":
+            parts.append("key present (%s)" % (inst["key"]["backend"] or "?"))
+        else:
+            parts.append("key missing")
+    parts.append("accounts %d" % inst["accounts"])
+    parts.append("pool %s" % inst["pool"])
+    if not inst["enabled"]:
+        parts.append("(disabled)")
+    marker = "ok" if inst["status"] == "ok" else "--"
+    return "  [%s]   %-12s %s" % (marker, inst["name"], "  ".join(parts))
+
+
+def render_text(summary):
+    lines = ["orkestra doctor %s" % summary["generated"], "", "core:"]
+    core = summary["core"]
+    lines.append(ok_line("git " + core["git"]) if core["git"] else no_line("git missing"))
+    lines.append(ok_line("python3 " + core["python3"]) if core["python3"]
+                 else no_line("python3 missing (ork-or, ork-usage need it)"))
+    lines.append(ok_line("timeout available") if core["timeout"]
+                 else no_line("no timeout/gtimeout (optional: brew install coreutils)"))
+
+    lines.append("")
+    lines.append("policy:")
+    policy = summary["policy"]
+    if policy["valid"]:
+        for key, item in policy["values"].items():
+            lines.append("  [ok]   %-22s %s  (%s)"
+                         % (key, item["value"] or "<empty>", item["source"]))
+    else:
+        lines.append(no_line("policy invalid or unreadable (ork-policy show); "
+                             "scripts that check it refuse to run"))
+        for line in policy["error"].splitlines():
+            lines.append("         " + line)
+
+    lines.append("")
+    lines.append("instruments (registry: %s):" % (summary["registry"] or "none"))
+    if summary["registry_error"]:
+        lines.append(no_line(summary["registry_error"]))
+    for inst in summary["instruments"]:
+        lines.append(instrument_text(inst))
+
+    if summary.get("pings"):
+        lines.append("")
+        lines.append("pings:")
+        lines.extend(summary["pings"])
+    return "\n".join(lines) + "\n"
+
+
+def mask_paths(text):
+    """Replace the user's home and the orkestra dirs with ~-relative labels (for --report).
+
+    The registry reports realpath()s, which differ from HOME/ORK_CONF on macOS (/tmp -> /private/tmp),
+    so both the literal path and its realpath are masked.
+    """
+    home = os.path.expanduser("~").rstrip("/")
+    homes = [home]
+    try:  # also the passwd home: $HOME may be overridden while PATH still points at the real one
+        import pwd
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    home_roots = []
+    for path in homes:
+        for candidate in (path, os.path.realpath(path)):
+            candidate = candidate.rstrip("/")
+            if candidate and candidate != "/" and candidate not in home_roots:
+                home_roots.append(candidate)
+    roots = [(path, "~") for path in home_roots]
+    for path, label in ((CONF, "~/.config/orkestra"), (ORK_HOME, "~/.orkestra")):
+        path = path.rstrip("/")
+        if not path:
+            continue
+        candidates = set([path, os.path.realpath(path)])
+        candidates = [c.rstrip("/") for c in candidates if c and c != "/"]
+        if any(c == root or c.startswith(root + "/")
+               for c in candidates for root in home_roots):
+            continue  # the home replacement already shortens it
+        roots.extend((candidate, label) for candidate in candidates)
+    seen = set()
+    for root, label in sorted(roots, key=lambda item: len(item[0]), reverse=True):
+        if root in seen:
+            continue
+        seen.add(root)
+        text = text.replace(root, label)
+    return text
+
+
+def write_cache(text):
+    """Best-effort 24h cache, like the old `| tee $ORK_CONF/doctor.txt`."""
+    try:
+        os.makedirs(CONF, mode=0o700, exist_ok=True)
+        path = os.path.join(CONF, "doctor.txt")
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def main():
+    summary = build_summary(live=MODE in ("text", "report"))
+    if MODE == "json":
+        sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+        return 0
+    text = render_text(summary)
+    if MODE == "report":
+        text = mask_paths(text)
+    else:
+        write_cache(text)
+    sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)
+    except Exception as exc:  # a broken registry/secret store must not crash the health check
+        sys.stderr.write("ork-doctor: %s\n" % exc)
+        sys.exit(1)
+PY

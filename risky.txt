@@ -1,0 +1,11 @@
+# Built-in risky WORDS. A path is risky if one of its words (split on / . _ - and camelCase,
+# lowercased) is listed here: ClaudeTokenRefresher.swift -> claude token refresher -> risky;
+# TokenlyApp.swift -> tokenly app swift -> not risky. Projects add globs with `risky_paths:` in config.
+# Risky files are written by ork-builder (ROUTING.md rule 1) and always reviewed (ork-gate never skips them).
+auth oauth sso jwt login logout signin signup
+token tokens credential credentials secret secrets keychain password passwords cookie cookies
+crypto encrypt decrypt cipher
+payment payments billing checkout stripe invoice
+migration migrations sql
+permission permissions sandbox
+env

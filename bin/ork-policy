@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""ork-policy: show and validate the conductor authority policy (see examples/policy.example.toml).
+
+  ork-policy show [--repo P]      effective values, one `key<TAB>value<TAB>source` line each
+  ork-policy get <key> [--repo P] print one effective value (bare on stdout; a list one item per line)
+  ork-policy validate [FILE]      check a policy file; exit 0 valid, 1 invalid (no FILE = resolved file)
+  ork-policy path                 print the policy file that would be used ("defaults" when none)
+
+The policy is resolved like _ork_policy_file.load(): an explicit path, else $ORK_POLICY, else
+$ORK_CONF/policy.toml, else the built-in defaults. `show`/`get` apply the strictest merge with the
+project's .orkestra/config.md (--repo P) and the ORK_* env overrides; a looser project/env value is
+ignored with one note on stderr. Exit 1 on an invalid policy file or value.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _ork_policy_file as P
+
+USAGE = __doc__
+# How `source` reads in the output: the policy file, or the defaults it fell back to.
+SOURCE_LABEL = {"defaults": "defaults", "policy": "policy", "project": "project", "env": "env"}
+
+
+def die(msg):
+    sys.stderr.write("ork-policy: %s\n" % str(msg).replace("\n", "\n  "))
+    return 1
+
+
+def take_repo(args):
+    """Pop `--repo P` / `--repo=P` out of args; returns (repo_path, error-or-None)."""
+    for i, arg in enumerate(args):
+        if arg == "--repo":
+            if i + 1 >= len(args):
+                return None, "--repo needs a path"
+            repo = args[i + 1]
+            del args[i:i + 2]
+            return repo, None
+        if arg.startswith("--repo="):
+            del args[i]
+            return arg.split("=", 1)[1], None
+    return None, None
+
+
+def cmd_show(repo):
+    eff = P.effective(repo)
+    for key in P.KEYS:
+        print("%s\t%s\t%s" % (key, P.fmt(eff[key]), SOURCE_LABEL.get(eff["why"][key], eff["why"][key])))
+    return 0
+
+
+def cmd_get(repo, key):
+    if key not in P.KEYS:
+        return die("unknown policy key %r (known: %s)" % (key, ", ".join(P.KEYS)))
+    value = P.effective(repo)[key]
+    if isinstance(value, (list, tuple)):
+        # Lists are lossless here: one item per line, so a glob may itself contain a comma.
+        for item in value:
+            print(P.fmt(item))
+        return 0
+    print(P.fmt(value))
+    return 0
+
+
+def cmd_validate(path):
+    values = P.load(path)
+    print("valid: %s" % values["source"])
+    return 0
+
+
+def cmd_path():
+    src = P.path_of()
+    print(src if src else "defaults")
+    return 0
+
+
+def main(argv):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0 if args else 1
+    cmd = args.pop(0)
+    try:
+        if cmd == "show":
+            repo, err = take_repo(args)
+            if err:
+                return die(err)
+            if args:
+                return die("unexpected argument %r\n\n%s" % (args[0], USAGE))
+            return cmd_show(repo)
+        if cmd == "get":
+            repo, err = take_repo(args)
+            if err:
+                return die(err)
+            if len(args) != 1:
+                return die("usage: ork-policy get <key> [--repo P]")
+            return cmd_get(repo, args[0])
+        if cmd == "validate":
+            if len(args) > 1:
+                return die("usage: ork-policy validate [FILE]")
+            return cmd_validate(args[0] if args else None)
+        if cmd == "path":
+            if args:
+                return die("unexpected argument %r\n\n%s" % (args[0], USAGE))
+            return cmd_path()
+        return die("unknown command %r\n\n%s" % (cmd, USAGE))
+    except P.PolicyError as exc:
+        return die(exc)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

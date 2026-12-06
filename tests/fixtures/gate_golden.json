@@ -1,0 +1,104 @@
+{
+  "small_no_verify": {
+    "lines": 20,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [],
+    "decision": "verify-first",
+    "next": "ork-verify check <WT>  # then ork-gate again",
+    "reason": "20 lines, no risky file; needs a passing ork-verify at this HEAD to skip review"
+  },
+  "small_built_by_deepseek": {
+    "lines": 60,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [
+      "deepseek"
+    ],
+    "reviewer_family": "google",
+    "decision": "review",
+    "next": "ork-ui review <WT> main <RD>/review<N>.md",
+    "reason": "60 lines < 150; agy (not a builder family)"
+  },
+  "small_built_by_agy": {
+    "lines": 60,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [
+      "google"
+    ],
+    "reviewer_family": "deepseek",
+    "decision": "review",
+    "next": "ork-ds review <WT> main <RD>/review<N>.md",
+    "reason": "60 lines < 150; DeepSeek review (not a builder family)"
+  },
+  "large_built_by_codex": {
+    "lines": 200,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [
+      "openai"
+    ],
+    "reviewer_family": "google",
+    "decision": "review",
+    "next": "ORK_AGY_MODEL=gemini-4-neon-high ork-ui review <WT> main <RD>/review<N>.md",
+    "reason": "200 lines >= 150; agy neon-high (not a builder family)"
+  },
+  "risky_small": {
+    "lines": 10,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [
+      "src/auth/login.py"
+    ],
+    "built_by": [],
+    "reviewer_family": "google",
+    "decision": "review-risky",
+    "next": "ORK_REVIEW_FOCUS=security ORK_AGY_MODEL=gemini-4-neon-high ork-ui review <WT> main <RD>/review<N>.md",
+    "reason": "risky files touched; agy neon-high, security focus"
+  },
+  "all_families_built": {
+    "lines": 60,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [
+      "anthropic",
+      "deepseek",
+      "google",
+      "openai"
+    ],
+    "reviewer_family": "anthropic",
+    "flag": "same-family: every family built part of this; tell the user",
+    "decision": "review",
+    "next": "Agent ork-builder in review mode: worktree <WT>, diff main...HEAD, out <RD>/review<N>.md; then ork-codex mark <WT> <RD>",
+    "reason": "60 lines < 150; ork-builder (not a builder family)"
+  },
+  "small_verified": {
+    "lines": 20,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [],
+    "built_by": [],
+    "decision": "skip",
+    "next": "",
+    "reason": "20 lines, no risky file, verify pass at HEAD"
+  },
+  "large_risky": {
+    "lines": 200,
+    "files": 1,
+    "range": "main...HEAD",
+    "risky": [
+      "src/auth/login.py"
+    ],
+    "built_by": [],
+    "reviewer_family": "openai",
+    "decision": "review-risky",
+    "next": "ORK_REVIEW_FOCUS=security ork-codex review <WT> main <RD>/review<N>.md",
+    "reason": "risky files touched; Codex, security focus"
+  }
+}

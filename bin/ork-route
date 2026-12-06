@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""ork-route: deterministic first-pass routing for plan subtasks (no LLM call). The conductor only overrides.
+
+  ork-route [--repo <path>] < tasks.tsv        one subtask per line: <id> TAB <task text> [TAB <files, space-separated>]
+  ork-route [--repo <path>] "<task text>" [--files "<files>"]
+
+Prints plan-table rows (ROUTING.md columns) and, last, one line:
+  ORK_ROUTE [{"id","owner","model","effort","why","files","flags"}, ...]
+
+Rules (ROUTING.md "Decision rules", first match wins):
+  1 risky files (risky.txt words / config risky_paths): those files -> ork-builder as their own row (<id>-risky);
+    the rest of the task is routed by the rules below. Risk words in the text but no files given: flag it.
+  2 low-risk text (docs, readme, summary, changelog, commit message, boilerplate, test skeleton): ork-or (Deploy)
+  3 UI words: agy (gemini-pro-orchestrator-neon; gemini-4-hydrogen-medium for styling/tiny tweaks)
+  4 hard words (algorithm, performance, optimize, parser, scheduler, concurrency, race, root cause, unclear):
+    Codex gpt-6.2-sol/medium, flagged "astra/high only with ORK_CODEX_JUSTIFY" (never picked here)
+  5 simple words (fix, rename, typo, tweak, bump, small, one-line) or tests-first t0: DeepSeek deepseek-flash
+  6 otherwise medium: alternate DeepSeek / agy across the batch
+Config overrides honored: `deepseek: off` (DeepSeek rows go to agy), `ui:` and `backend:` when set.
+Unavailable (24h): a tool+model the scripts recorded as unusable (not supported for the plan, not logged in, CLI too
+old: $ORK_CONF/unavailable.jsonl, written on tool-fail) is replaced by the next one (DeepSeek <-> agy, Codex -> DeepSeek).
+  ork-route --unavailable          list live entries      ork-route --clear-unavailable   forget them all
+Idle Codex quota ("use it or lose it"): when `ork-usage --idle` says the weekly Codex quota will mostly go unused by
+its reset (idle >= ORK_IDLE_MIN, default 0.35, fresh snapshot only), DeepSeek rows go to Codex gpt-6.2-sol/medium
+(free that week, DeepSeek is paid), at most 3 rows per batch. ORK_IDLE=0 turns it off.
+Never picks an expensive tier. Heuristic: read the rows, change what is wrong, and say why in the plan.
+"""
+import json, os, re, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _ork_policy as P
+import _ork_registry as R
+
+W = lambda *ws: re.compile(r"\b(" + "|".join(ws) + r")\b", re.I)
+RISK_TXT = W("auth\\w*", "oauth", "login", "token\\w*", "credential\\w*", "secret\\w*", "keychain", "password\\w*",
+             "encrypt\\w*", "crypto\\w*", "payment\\w*", "billing", "checkout", "migration\\w*", "permission\\w*", "jwt", "sso")
+TEXT = W("docs?", "readme", "summar\\w+", "changelog", "commit message", "boilerplate", "test skeletons?", "documentation",
+         "comments?")
+UI = W("ui", "ux", "view\\w*", "components?", "css", "layout", "screens?", "buttons?", "swiftui", "tailwind", "pages?",
+       "styl\\w+", "modal", "menu\\w*", "panel", "icons?", "animation\\w*", "frontend", "card", "theme", "dark mode")
+UI_SMALL = W("styl\\w+", "colou?rs?", "spacing", "padding", "margin", "font", "icon", "tweak", "copy", "label")
+HARD = W("algorithm\\w*", "performance", "perf", "optimi[sz]\\w*", "parser", "scheduler", "concurren\\w+", "race",
+         "deadlock", "root cause", "unclear", "investigate", "cross-cutting", "cache invalidation", "memory leak", "cpu")
+SIMPLE = W("fix", "rename", "typo", "tweak", "bump", "small", "one-line", "minor", "trivial", "add tests?", "tests? for",
+           "failing tests?", "tests-first")
+
+TIER_TEXT = {
+    "cheap": "cheap pay-as-you-go",
+    "free": "free",
+    "subscription-limited": "subscription-limited",
+}
+FALLBACK_INST = {
+    "name": "ork-builder",
+    "label": "ork-builder",
+    "kind": "claude-agent",
+    "roles": ["code", "review"],
+    "tools": ["ork-builder"],
+    "family": "anthropic",
+    "tier": "subscription-limited",
+    "third_party": False,
+    "strengths": [],
+    "priority": {},
+    "models": {"default": "sonnet", "expensive": []},
+    "efforts": {"default": "", "expensive": []},
+    "strength_models": {},
+    "justify_env": "",
+}
+STRENGTH_FALLBACKS = {
+    "risky": ("risky", "backend-hard", "backend-medium", "backend-simple", "ui"),
+    "text": ("text", "backend-simple", "backend-medium", "backend-hard", "ui", "risky"),
+    "ui-small": ("ui-small", "ui", "backend-medium", "backend-simple", "backend-hard", "risky"),
+    "ui": ("ui", "backend-medium", "backend-simple", "backend-hard", "risky"),
+    "backend-hard": ("backend-hard", "backend-medium", "backend-simple", "risky", "ui"),
+    "backend-simple": ("backend-simple", "tests", "backend-medium", "backend-hard", "ui", "risky"),
+    "backend-medium": ("backend-medium", "backend-simple", "backend-hard", "ui", "risky"),
+}
+
+
+def unav_path():
+    conf = os.environ.get("ORK_CONF") or os.path.expanduser("~/.config/orkestra")
+    return os.path.join(os.path.expanduser(conf), "unavailable.jsonl")
+
+
+def unavailable():
+    """Live (<24h) unusable tool+model pairs recorded by the dispatch scripts."""
+    out, now = [], time.time()
+    try:
+        lines = open(unav_path()).read().splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if now - float(e.get("epoch", 0)) < 86400:
+            out.append(e)
+    return out
+
+
+def label_tools(reg):
+    """Map instrument label -> tuple of tool ids from the registry."""
+    out = {}
+    for inst in reg.get("instruments", {}).values():
+        lbl = inst["label"]
+        tools = list(out.get(lbl, ()))
+        for t in inst.get("tools", ()):
+            if t not in tools:
+                tools.append(t)
+        out[lbl] = tuple(tools)
+    return out
+
+
+def is_unav(owner, model, ua, tools_by_label):
+    tools = tools_by_label.get(owner, ())
+    return any(e.get("tool") in tools and e.get("model") in (model, "default") for e in ua)
+
+
+def codex_idle():
+    """(idle 0..1, text) from ork-usage --idle; (0, reason) when unknown or turned off."""
+    if os.environ.get("ORK_IDLE", "1") == "0":
+        return 0.0, "off"
+    try:
+        o = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "ork-usage"), "--idle"],
+                           capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"CODEX_IDLE ([0-9.]+) (.*)", o)
+        return (float(m.group(1)), m.group(2).strip()) if m else (0.0, "unknown")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0.0, "unknown"
+
+
+def inst_model(inst, strength=None):
+    if strength:
+        sm = inst.get("strength_models", {}).get(strength)
+        if sm:
+            return sm
+    return inst.get("models", {}).get("default") or "—"
+
+
+def inst_effort(inst):
+    return inst.get("efforts", {}).get("default") or "—"
+
+
+def inst_tier(inst):
+    t = inst.get("tier") or "subscription-limited"
+    return TIER_TEXT.get(t, t)
+
+
+def candidates_for(reg, strength, allow_third_party=True):
+    """Enabled instruments for `strength`, falling back to role='text' when strength='text' is empty."""
+    cands = R.instruments(reg, strength=strength)
+    if not cands and strength == "text":
+        cands = R.instruments(reg, role="text")
+    if not allow_third_party:
+        cands = [i for i in cands if not i.get("third_party")]
+    return cands
+
+
+def pick_inst(reg, strength, allow_third_party=True, exclude=()):
+    """First matching enabled instrument across strength fallbacks, then any code/enabled instrument."""
+    excl = set(exclude)
+    for s in STRENGTH_FALLBACKS.get(strength, (strength,)):
+        for inst in candidates_for(reg, s, allow_third_party=allow_third_party):
+            if inst["name"] not in excl:
+                return inst
+    for pool in (R.instruments(reg, role="code"), R.instruments(reg)):
+        for inst in pool:
+            if not allow_third_party and inst.get("third_party"):
+                continue
+            if inst["name"] not in excl:
+                return inst
+    return None
+
+
+def resolve_config_target(reg, value):
+    """Resolve config ui:/backend: name to a registry instrument."""
+    aliases = {"claude": "ork-builder", "antigravity": "agy"}
+    key = aliases.get(value.lower(), value)
+    insts = reg.get("instruments", {})
+    if key in insts:
+        return insts[key]
+    low = key.lower()
+    for inst in insts.values():
+        if inst["name"].lower() == low or inst["label"].lower() == low:
+            return inst
+    for inst in insts.values():
+        if value in inst.get("tools", ()) or low in inst.get("tools", ()):
+            return inst
+    return None
+
+
+def make_row(inst, strength, why):
+    return {
+        "inst": inst,
+        "strength": strength,
+        "owner": inst["label"],
+        "model": inst_model(inst, strength),
+        "effort": inst_effort(inst),
+        "tier": inst_tier(inst),
+        "why": why,
+    }
+
+
+def alt_candidates(reg, cur_inst, strength, ds_off):
+    """Ordered fallback candidates when the selected instrument/model is unavailable."""
+    seen = {cur_inst["name"]}
+    out = []
+    for s in (strength, "backend-medium", "backend-simple", "backend-hard", "ui"):
+        for inst in R.instruments(reg, strength=s):
+            if inst["name"] in seen:
+                continue
+            if ds_off and inst.get("third_party"):
+                continue
+            seen.add(inst["name"])
+            out.append(inst)
+    return out
+
+
+def adjust(r, flags, ctx):
+    """Idle-quota and unavailable-tool overrides on a routed row (after config overrides)."""
+    codex = R.by_tool(ctx["reg"], "codex")
+    if (codex and codex.get("enabled", True) and r["inst"].get("tier") == "cheap"
+            and "code" in r["inst"].get("roles", ()) and ctx["idle"] >= ctx["idle_min"] and ctx["idle_left"] > 0):
+        cx_model = inst_model(codex)
+        cx_effort = inst_effort(codex)
+        if not is_unav(codex["label"], cx_model, ctx["ua"], ctx["tools_by_label"]):
+            ctx["idle_left"] -= 1  # ork-codex allows 4 runs per run: keep one for an escalation
+            old_owner = r["owner"]
+            r.update(
+                inst=codex, owner=codex["label"], model=cx_model, effort=cx_effort, tier=inst_tier(codex),
+                why=r["why"] + f"; idle Codex quota {ctx['idle']:.2f} ({ctx['idle_txt']}): free this week, {old_owner} is paid",
+            )
+    if "code" not in r["inst"].get("roles", ()) or r["strength"] == "risky":
+        return
+    tried = {r["inst"]["name"]}
+    for _ in range(2):
+        if not is_unav(r["owner"], r["model"], ctx["ua"], ctx["tools_by_label"]):
+            return
+        cands = [c for c in alt_candidates(ctx["reg"], r["inst"], r["strength"], ctx["ds_off"]) if c["name"] not in tried]
+        if not cands:
+            break
+        cand = cands[0]
+        tried.add(cand["name"])
+        flags.append(f"{r['owner']}/{r['model']} unavailable (<24h, ork-route --unavailable)")
+        r.update(
+            inst=cand, owner=cand["label"], model=inst_model(cand, r["strength"]),
+            effort=inst_effort(cand), tier=inst_tier(cand),
+            why=r["why"] + f"; {cand['label']}: previous pick unavailable",
+        )
+    if is_unav(r["owner"], r["model"], ctx["ua"], ctx["tools_by_label"]):
+        risky_inst = pick_inst(ctx["reg"], "risky", allow_third_party=not ctx["ds_off"]) or FALLBACK_INST
+        flags.append(f"both picks unavailable: route to {risky_inst['label']} or ask the user")
+
+
+ROW = "| {id} | {owner} | {model} | {effort} | {tier} | {why} | {files} | — | <cmd> |"
+
+
+def route(tid, text, files, ctx):
+    flags, rows = [], []
+    reg = ctx["reg"]
+    risky_inst = (pick_inst(reg, "risky", allow_third_party=not ctx["ds_off"])
+                  or (None if ctx["ds_off"] else pick_inst(reg, "risky")) or FALLBACK_INST)
+    risky = P.risky_files(files, ctx["pats"]) if files else []
+    rest = [f for f in files if f not in risky]
+    if risky:
+        rows.append(dict(
+            id=f"{tid}-risky" if rest else tid, owner=risky_inst["label"],
+            model=inst_model(risky_inst, "risky"), effort=inst_effort(risky_inst),
+            tier=inst_tier(risky_inst),
+            why="rule 1: risky files (" + ", ".join(risky[:4]) + ")", files=" ".join(risky), flags=["review-risky"],
+        ))
+        if not rest:
+            return rows
+    elif RISK_TXT.search(text):
+        flags.append(f"risk words in text: list the files; risky files go to {risky_inst['label']} as their own row")
+    files = rest
+    if TEXT.search(text) and not UI.search(text) and not HARD.search(text):
+        inst = pick_inst(reg, "text") or FALLBACK_INST
+        r = make_row(inst, "text", "rule 2: low-risk text")
+    elif UI.search(text):
+        small = bool(UI_SMALL.search(text) or SIMPLE.search(text))
+        s = "ui-small" if small else "ui"
+        default_ui = pick_inst(reg, s) or FALLBACK_INST
+        ui_cfg = ctx["ui"]
+        if not ui_cfg or ui_cfg.lower() in (default_ui["name"].lower(), default_ui["label"].lower()):
+            r = make_row(default_ui, s, "rule 3: UI" + (" (small)" if small else ""))
+        else:
+            target = resolve_config_target(reg, ui_cfg) or default_ui
+            r = make_row(target, s, f"rule 3: UI, config ui: {ui_cfg}")
+            r.update(model="per config ui:", effort="—")
+    elif HARD.search(text):
+        inst = pick_inst(reg, "backend-hard") or FALLBACK_INST
+        r = make_row(inst, "backend-hard", "rule 4: hard backend")
+        if inst["name"] == "codex":
+            flags.append("astra/high only with ORK_CODEX_JUSTIFY + tell the user")
+        elif inst.get("justify_env") and (inst["models"]["expensive"] or inst["efforts"]["expensive"]):
+            flags.append(f"expensive tier only with {inst['justify_env']} + tell the user")
+    elif SIMPLE.search(text):
+        inst = pick_inst(reg, "backend-simple") or FALLBACK_INST
+        r = make_row(inst, "backend-simple", "rule 4: simple")
+    else:
+        med = R.instruments(reg, strength="backend-medium")
+        if med:
+            inst = med[ctx["alt"] % len(med)]
+            ctx["alt"] += 1
+            why = ("rule 4: medium, alternate " + "/".join(i["label"] for i in med)) if len(med) > 1 else "rule 4: medium"
+        else:
+            inst = pick_inst(reg, "backend-medium") or FALLBACK_INST
+            why = "rule 4: medium"
+        r = make_row(inst, "backend-medium", why)
+    be = ctx["backend"]
+    if "code" in r["inst"].get("roles", ()) and "UI" not in r["why"] and be not in ("", "auto"):
+        target = resolve_config_target(reg, be)
+        if target:
+            r.update(inst=target, owner=target["label"], tier=inst_tier(target), why=r["why"] + f"; config backend: {be}")
+        else:
+            r.update(why=r["why"] + f"; config backend: {be}")
+    if ctx["ds_off"] and r["inst"].get("third_party"):
+        if r["strength"] == "text":
+            cands = candidates_for(reg, "text", allow_third_party=False)
+            if cands:
+                repl = cands[0]
+                r.update(inst=repl, owner=repl["label"], model=inst_model(repl, "text"),
+                         effort=inst_effort(repl), tier=inst_tier(repl), why=r["why"] + "; deepseek: off")
+            elif r["inst"]["name"] == "ork-or":
+                flags.append("deepseek: off -> ork-or skips Deploy (OpenRouter free only)")
+            else:
+                repl = pick_inst(reg, "text", allow_third_party=False) or FALLBACK_INST
+                r.update(inst=repl, owner=repl["label"], model=inst_model(repl, "text"),
+                         effort=inst_effort(repl), tier=inst_tier(repl), why=r["why"] + "; deepseek: off")
+        else:
+            repl = pick_inst(reg, r["strength"], allow_third_party=False) or FALLBACK_INST
+            r.update(inst=repl, owner=repl["label"], model=inst_model(repl, r["strength"]),
+                     effort=inst_effort(repl), tier=inst_tier(repl), why=r["why"] + "; deepseek: off")
+    adjust(r, flags, ctx)
+    rows.append(dict(id=tid, files=" ".join(files) or "<paths>", flags=flags, **r))
+    return rows
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] in (["-h"], ["--help"]): print(__doc__); return 0
+    if a[:1] == ["--unavailable"]:
+        for e in unavailable():
+            print(f"{e.get('ts')}  {e.get('tool')}/{e.get('model')}  {e.get('reason')}")
+        return 0
+    if a[:1] == ["--clear-unavailable"]:
+        u = unav_path()
+        if os.path.exists(u):
+            os.replace(u, u + ".cleared")
+        print("unavailable list cleared (old entries kept in unavailable.jsonl.cleared)")
+        return 0
+    try:
+        reg = R.load()
+    except R.RegistryError as exc:
+        print(f"ork-route: {exc}", file=sys.stderr)
+        return 1
+    repo = os.getcwd()
+    if "--repo" in a:
+        i = a.index("--repo"); repo = a[i + 1]; del a[i:i + 2]
+    tasks = []
+    if a:
+        files = ""
+        if "--files" in a:
+            i = a.index("--files"); files = a[i + 1]; del a[i:i + 2]
+        tasks.append(("t1", " ".join(a), files.split()))
+    else:
+        for line in sys.stdin:
+            if not line.strip(): continue
+            parts = line.rstrip("\n").split("\t")
+            tasks.append((parts[0], parts[1] if len(parts) > 1 else "", (parts[2] if len(parts) > 2 else "").split()))
+    ctx = {"reg": reg, "tools_by_label": label_tools(reg), "pats": P.risky_patterns(repo), "alt": 0,
+           "ui": (P.cfg(repo, "ui").split() or [""])[0], "backend": (P.cfg(repo, "backend").split() or [""])[0],
+           "ds_off": P.cfg(repo, "deepseek").startswith("off"), "ua": unavailable(),
+           "idle_min": float(os.environ.get("ORK_IDLE_MIN", "0.35")), "idle_left": 3}
+    ctx["idle"], ctx["idle_txt"] = codex_idle()
+    out = []
+    for tid, text, files in tasks:
+        out += route(tid, text, files, ctx)
+    for r in out:
+        print(ROW.format(**r))
+    print("ORK_ROUTE " + json.dumps([{k: r[k] for k in ("id", "owner", "model", "effort", "why", "files", "flags")}
+                                     for r in out], ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

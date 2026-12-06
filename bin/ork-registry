@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""ork-registry: inspect the instrument registry (see examples/instruments.example.toml).
+
+  ork-registry path                                print the registry file load() would use
+  ork-registry list                                TSV: name kind family tier enabled
+  ork-registry get <name> [field]                  one instrument (key<TAB>value), or one field
+  ork-registry validate                            check the file; exit 0 valid, 1 invalid
+  ork-registry families                            TSV: tool family (for the review rule)
+  ork-registry routing-table                       markdown table of every instrument
+  ork-registry expensive <name> <model> <effort>   exit 0 = expensive, 1 = not
+
+The registry is resolved like _ork_registry.load(): an explicit path, else $ORK_INSTRUMENTS,
+else $ORK_CONF/instruments.toml, else the kit's examples/instruments.example.toml. Pass a path as
+the last argument or with --path <file>. Never prints secrets: only env var / Keychain service names.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _ork_registry as R
+
+USAGE = __doc__
+# positionals each command takes before a trailing registry path may follow
+ARITY = {"path": 0, "list": 0, "validate": 0, "families": 0, "routing-table": 0,
+         "get": 2, "expensive": 3}
+
+
+def die(msg):
+    sys.stderr.write("ork-registry: %s\n" % msg)
+    return 1
+
+
+def fmt(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return ",".join(fmt(v) for v in value)
+    if isinstance(value, dict):
+        return ",".join("%s=%s" % (k, fmt(v)) for k, v in value.items()) or "-"
+    return str(value)
+
+
+def cell(value):
+    return fmt(value).replace("|", "\\|") or "—"
+
+
+def cmd_path(reg):
+    print(reg["source"])
+    return 0
+
+
+def cmd_list(reg):
+    for inst in reg["instruments"].values():
+        print("\t".join([inst["name"], inst["kind"], inst["family"], inst["tier"],
+                         fmt(inst["enabled"])]))
+    return 0
+
+
+def cmd_get(reg, name, field=None):
+    inst = R.get(reg, name)
+    if field is None:
+        for key, value in inst.items():
+            print("%s\t%s" % (key, fmt(value)))
+        return 0
+    if field not in inst:
+        return die("instrument %r has no field %r" % (name, field))
+    print(fmt(inst[field]))
+    return 0
+
+
+def cmd_validate(reg):
+    print("valid: %s (%d instruments)" % (reg["source"], len(reg["instruments"])))
+    return 0
+
+
+def cmd_families(reg):
+    for inst in reg["instruments"].values():
+        for tool in inst["tools"]:
+            print("%s\t%s" % (tool, inst["family"]))
+    return 0
+
+
+def cmd_routing_table(reg):
+    print("| label | kind | family | tier | roles | strengths | default model/effort | expensive |")
+    print("|---|---|---|---|---|---|---|---|")
+    for inst in reg["instruments"].values():
+        model = inst["models"].get("default") or ""
+        effort = inst["efforts"].get("default") or ""
+        default = "%s / %s" % (model, effort) if effort else (model or "—")
+        expensive = list(inst["models"].get("expensive", [])) + list(inst["efforts"].get("expensive", []))
+        label = cell(inst["label"]) + ("" if inst["enabled"] else " (disabled)")
+        print("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            label, cell(inst["kind"]), cell(inst["family"]), cell(inst["tier"]),
+            cell(inst["roles"]), cell(inst["strengths"]), cell(default),
+            cell(expensive) if expensive else "—"))
+    return 0
+
+
+def main(argv):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0 if args else 1
+    cmd = args.pop(0)
+    if cmd not in ARITY:
+        return die("unknown command %r\n\n%s" % (cmd, USAGE))
+    path = None
+    if "--path" in args:
+        i = args.index("--path")
+        if i + 1 >= len(args):
+            return die("--path needs a file")
+        path = args[i + 1]
+        del args[i:i + 2]
+    if path is None and args and len(args) - 1 <= ARITY[cmd] and os.path.isfile(args[-1]):
+        path = args.pop()
+    try:
+        reg = R.load(path)
+    except R.RegistryError as exc:
+        return die(str(exc).replace("\n", "\n  "))
+    try:
+        if cmd == "get":
+            if not args or len(args) > 2:
+                return die("usage: ork-registry get <name> [field]")
+            return cmd_get(reg, args[0], args[1] if len(args) > 1 else None)
+        if cmd == "expensive":
+            if len(args) != 3:
+                return die("usage: ork-registry expensive <name> <model> <effort>")
+            return 0 if R.is_expensive(R.get(reg, args[0]), args[1], args[2]) else 1
+        if args:
+            return die("unexpected argument %r\n\n%s" % (args[0], USAGE))
+        return {"path": cmd_path, "list": cmd_list, "validate": cmd_validate,
+                "families": cmd_families, "routing-table": cmd_routing_table}[cmd](reg)
+    except KeyError as exc:
+        return die("unknown instrument %s" % exc)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

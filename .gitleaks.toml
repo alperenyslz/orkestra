@@ -1,0 +1,12 @@
+# gitleaks config for the CI secret scan.
+# Extend the default rule set. Allow only synthetic credentials: files under
+# tests/ whose secret value starts with FAKE-. Nothing else is allowlisted.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic FAKE- test credentials under tests/"
+condition = "AND"
+paths = ['''^tests/''']
+regexTarget = "secret"
+regexes = ['''^FAKE-''']
