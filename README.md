@@ -2,6 +2,8 @@
 
 **One conductor. Every model.**
 
+![Install, register your own instruments, route a plan](docs/assets/demo.gif)
+
 Give a coding task to Claude Code, Codex CLI, or Gemini CLI. That session acts as the conductor. It breaks the task into a plan you can approve, then sends the work to instruments such as Codex, Antigravity, DeepSeek, or your own endpoint. Instruments work in separate Git worktrees. The conductor verifies the integrated changes, routes review to a different model family when the review gate calls for it, and reports the results and usage. You decide whether to merge.
 
 ## How it works

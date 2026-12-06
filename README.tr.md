@@ -2,6 +2,8 @@
 
 **One conductor. Every model.**
 
+![Kurulum, kendi enstrümanlarınızı ekleme, plan rotalama](docs/assets/demo.gif)
+
 Bir kodlama görevini Claude Code, Codex CLI veya Gemini CLI oturumuna verin. Oturum bir plan hazırlar ve onayınızdan sonra işleri ayrı Git worktree'lerine dağıtır. Değişiklikleri doğrular, gerektiğinde farklı bir model ailesine inceletir ve sonucu raporlar. Birleştirme kararını siz verirsiniz.
 
 ## Kurulum
