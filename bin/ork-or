@@ -45,6 +45,10 @@ for _k in ("code", "text"):
 DENY = ["1.7b", "lfm-", "particle-1", "flint-", "inkling", "ling-", "dots-"]
 TASK_KIND = {"boilerplate": "code", "tests": "code", "summarize": "text", "docs": "text",
              "commit-msg": "text", "generic": "text", "digest": "text", "report": "text"}
+# Script-initiated calls (ork-wt commit messages, task digests, ork-report drafts) must honor the
+# repo's `deepseek: off` switch by staying first-party; a conductor's manual `--task generic` text
+# dispatch keeps the legacy "skip Deploy, use OpenRouter free" behavior.
+AUTO_TASKS = ("commit-msg", "digest", "report")
 SYSTEM = {
     "summarize": "Summarize the input for a senior engineer. Bullet points, keep every number, name, path and error verbatim. No filler.",
     "boilerplate": "Write the requested code exactly as specified. Output only the file contents in one fenced code block per file, preceded by the file path on its own line. No explanations.",
@@ -238,8 +242,12 @@ def cmd_gen(a):
     for pth in (a.out, a.inp):
         if pth != "-" and repo_cfg(pth, "cheap_text") == "off" and os.environ.get("ORK_OR_FORCE") != "1":
             sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'cheap_text: off'")
-        if pth != "-" and repo_cfg(pth, "deepseek") == "off" and a.provider != "openrouter":
-            a.provider = "openrouter"  # deepseek: off keeps code away from Deploy too
+        if pth != "-" and repo_cfg(pth, "deepseek") == "off":
+            if a.task in AUTO_TASKS and os.environ.get("ORK_OR_FORCE") != "1":
+                sys.exit("ork-or: refused: this repo's .orkestra/config.md says 'deepseek: off' "
+                         "(automatic text calls stay first-party)")
+            if a.provider != "openrouter":
+                a.provider = "openrouter"  # deepseek: off keeps code away from Deploy too
     text = sys.stdin.read() if a.inp == "-" else Path(a.inp).read_text()
     for pat in SECRET_PATTERNS:
         if re.search(pat, text):

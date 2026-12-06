@@ -133,6 +133,36 @@ class FixbriefOwnerTest(unittest.TestCase):
         self.assertEqual(data["dispatch"], "")
         self.assertIn("ork-fixbrief:", p.stderr)
 
+    def test_claude_agent_owner_gets_agent_tool_dispatch(self):
+        self.write_registry(raw=textwrap.dedent("""
+            [instrument.ork-builder]
+            kind = "claude-agent"
+            roles = ["code"]
+            strengths = ["risky"]
+            models = { default = "sonnet" }
+        """))
+        data, _ = self.run_fixbrief(RISKY_REVIEW)
+        self.assertEqual(data["owner"], "ork-builder")
+        self.assertEqual(data["dispatch"], "Agent tool: ork-builder")
+
+    def test_third_party_off_filters_the_fix_owner_to_first_party(self):
+        with open(os.path.join(self.conf, "policy.toml"), "w", encoding="utf-8") as fh:
+            fh.write('third_party_code = "off"\n')
+        self.write_registry(raw='[instrument.tp]\nkind = "cli"\nlabel = "tp"\nroles = ["code"]\nthird_party = true\n'
+                                'run = "true {worktree} {brief} {out}"\nreview = "true {base} {out}"\n'
+                                'strengths = ["fix-loop"]\nmodels = { default = "tp-model" }\n\n'
+                                + instrument_toml("safe", ["fix-loop"]))
+        data, _ = self.run_fixbrief(NON_RISKY_REVIEW)
+        self.assertEqual(data["owner"], "safe")
+
+    def test_text_only_registry_names_no_writer(self):
+        self.write_registry(raw='[instrument.ork-or]\nkind = "builtin"\ncommand = "ork-or"\n'
+                                'roles = ["text"]\nstrengths = ["text"]\n')
+        data, p = self.run_fixbrief(NON_RISKY_REVIEW)
+        self.assertEqual(data["owner"], "unknown")
+        self.assertEqual(data["dispatch"], "")
+        self.assertIn("no eligible", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

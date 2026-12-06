@@ -19,6 +19,7 @@ ork-run to that owner, in the integration worktree (no new worktree).
 import glob, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _ork_policy as P
+import _ork_policy_file as PF
 import _ork_registry as R
 
 
@@ -33,21 +34,45 @@ def route_logic():
     return mod
 
 
-def owner_for(reg, strength):
-    """Instrument NAME for a fix: the "risky" chain, or "fix-loop" then ork-route's backend-simple chain.
+def third_party_allowed(rd):
+    """True when a third-party fix owner may be dispatched without an approval, mirroring ork_third_party_gate:
+    policy `on`, or policy `ask` with the repo's `deepseek: on`."""
+    pol = "ask"
+    try:
+        pol = PF.effective(rd).get("third_party_code", "ask")
+    except Exception:
+        pol = "ask"
+    if pol == "on":
+        return True
+    return pol == "ask" and P.cfg(rd, "deepseek") == "on"
 
-    Last resort is any code-role instrument, then any instrument; None when the registry is empty.
+
+def eligible(inst, allow_tp):
+    """A fix writer must be able to edit code (the `code` role) and pass the third-party policy."""
+    if "code" not in inst.get("roles", ()):
+        return False
+    if inst.get("third_party") and not allow_tp:
+        return False
+    return True
+
+
+def owner_for(reg, strength, rd):
+    """Instrument dict for a fix: the "risky" chain, or "fix-loop" then ork-route's backend-simple chain.
+
+    Every candidate and fallback must have the `code` role and pass the repo's third_party_code policy;
+    None when no eligible writer exists.
     """
     route = route_logic()
     chain = (route.STRENGTH_FALLBACKS["risky"] if strength == "risky"
              else ("fix-loop",) + route.STRENGTH_FALLBACKS["backend-simple"])
+    allow_tp = third_party_allowed(rd)
     for s in chain:
-        cands = R.instruments(reg, strength=s)
-        if cands:
-            return cands[0]["name"]
-    for pool in (R.instruments(reg, role="code"), R.instruments(reg)):
-        if pool:
-            return pool[0]["name"]
+        for inst in R.instruments(reg, strength=s):
+            if eligible(inst, allow_tp):
+                return inst
+    for inst in R.instruments(reg, role="code"):
+        if eligible(inst, allow_tp):
+            return inst
     return None
 
 
@@ -124,14 +149,20 @@ def main():
     risky = P.risky_files(files, P.risky_patterns(rd))
     # the fix owner comes from the registry, like ork-route: risky files -> "risky", else "fix-loop"
     try:
-        owner = owner_for(R.load(), "risky" if risky else "fix-loop") or "unknown"
+        inst = owner_for(R.load(), "risky" if risky else "fix-loop", rd)
+        owner = inst["name"] if inst else "unknown"
     except R.RegistryError as exc:
+        inst = None
         owner = "unknown"
         print(f"ork-fixbrief: {exc}", file=sys.stderr)
     if owner == "unknown":
-        print("ork-fixbrief: no registry instrument to name as owner; dispatch with ork-run manually",
-              file=sys.stderr)
-    dispatch = (f"ork-run {owner} run <integration-worktree> <brief> <out.md>" if owner != "unknown" else "")
+        print("ork-fixbrief: no eligible code-role writer in the registry (roles or third_party_code policy); "
+              "dispatch with ork-run manually", file=sys.stderr)
+        dispatch = ""
+    elif inst.get("kind") == "claude-agent":
+        dispatch = f"Agent tool: {owner}"
+    else:
+        dispatch = f"ork-run {owner} run <integration-worktree> <brief> <out.md>"
     print("ORK_FIXBRIEF " + json.dumps({"brief": path, "items": len(items), "skipped_no_evidence": skipped,
                                          "verify_failures": len(vfail), "risky": risky,
                                          "owner": owner, "dispatch": dispatch}))

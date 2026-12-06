@@ -395,8 +395,23 @@ def instruments(reg, role=None, strength=None, enabled_only=True):
 
 
 def get(reg, name):
-    """The normalized instrument named `name`; KeyError when it does not exist."""
-    return reg["instruments"][name]
+    """The normalized instrument named `name`; KeyError when it does not exist.
+
+    Also resolves a display label (case-insensitive) or a tool id to the registry name, so the
+    `owner` value ork-route prints (e.g. ``DeepSeek``) works directly with ``ork-registry get``
+    and ``ork-run``.
+    """
+    instruments = reg.get("instruments", {})
+    if name in instruments:
+        return instruments[name]
+    low = name.lower()
+    for inst in instruments.values():
+        if inst["name"].lower() == low or inst.get("label", "").lower() == low:
+            return inst
+    for inst in instruments.values():
+        if any(tool.lower() == low for tool in inst.get("tools", ())):
+            return inst
+    raise KeyError(name)
 
 
 def by_tool(reg, tool_id):

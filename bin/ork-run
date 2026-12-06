@@ -137,6 +137,12 @@ task="$(basename "${out%.out.md}")"; task="${task%.md}"
 
 dispatch_gate() {
   [ "$mode" = run ] || return 0
+  # Text-only instruments (no code role) write only their out.md, never the worktree: recon summaries
+  # and cheap text must be able to run before the plan is approved (CONDUCTOR.md step 2).
+  case ",$(field roles)," in
+    *,code,*) ;;
+    *) return 0;;
+  esac
   local autonomy
   autonomy="$(ork_policy autonomy "$wt")"
   ORK_AUTONOMY="$autonomy" ork_dispatch_gate "$rd" "$task"
