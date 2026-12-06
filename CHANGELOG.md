@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-06
 
 - Install the kit and configure a Claude Code, Codex CLI, or Gemini CLI conductor.
 - Route work through a TOML instrument registry with built-in tools, custom CLIs, and compatible API endpoints.

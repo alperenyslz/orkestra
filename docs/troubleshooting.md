@@ -11,6 +11,14 @@ Use `ork-doctor --json` for a machine-readable summary without live pings. Use `
 - If an instrument reports missing authentication, sign in to its CLI or check the configured key's variable and service. A key status check only indicates presence. For an OpenAI-compatible API instrument, make sure Claude Code and LiteLLM are both installed. [Instrument setup](instruments.md)
 - If a dispatch reports `UNAVAILABLE:`, fix the named CLI, model, or sign-in issue. Use `ork-route --unavailable` to inspect the temporary exclusions or `ork-route --clear-unavailable` to clear them after fixing the cause.
 
+## Known limitations
+
+- No ripwire build is available for Intel macOS (`darwin-x86_64`); the installer skips it with a warning and the optional ripwire checks stay off.
+- Drain running dispatches before upgrading the kit. The writer-lock protocol changed in 0.1.0, so a dispatch started by an older version may not see the new lock.
+- `ps` (procps) is required. The writer-slot checks use `ps -o ppid= -p <pid>`, and minimal Linux images such as the `ubuntu` Docker image do not ship it. Install procps (Debian/Ubuntu: `sudo apt-get install -y procps`); `ork-doctor` reports when it is missing.
+- Python 3.9 or later is required. Python 3.9 is tested on macOS only in CI.
+- Windows is not supported; use WSL.
+
 ## Exit codes
 
 Read the command's message alongside its exit code. These are the main conventions across the kit.

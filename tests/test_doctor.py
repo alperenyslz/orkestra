@@ -121,7 +121,7 @@ class DoctorTest(unittest.TestCase):
             self.assertIn(key, data)
         self.assertEqual(data["registry"], os.path.realpath(self.registry))
         self.assertEqual(data["registry_error"], "")
-        self.assertEqual(set(data["core"]), {"git", "python3", "timeout"})
+        self.assertEqual(set(data["core"]), {"git", "python3", "ps", "timeout"})
         self.assertTrue(data["policy"]["valid"])
 
         instruments = dict((i["name"], i) for i in data["instruments"])
@@ -164,6 +164,33 @@ class DoctorTest(unittest.TestCase):
             self.assertNotIn(path, out)
         self.assertNotIn(ACCOUNT, out)
         self.assertNotIn(SECRET_VALUE, out + r.stderr)
+
+    def test_missing_ps_is_reported(self):
+        """A minimal image without procps: PATH holds only what the doctor needs, no `ps`."""
+        pathbin = os.path.join(self.tmp, "pathbin")
+        os.makedirs(pathbin)
+        for tool in ("bash", "sh", "python3", "git", "mkdir", "dirname", "readlink",
+                     "uname", "cat", "sed", "awk", "tr", "find"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(pathbin, tool))
+
+        r = self.doctor(PATH=pathbin)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ps_lines = [line for line in r.stdout.splitlines()
+                    if "ps" in line and "procps" in line]
+        self.assertTrue(ps_lines, r.stdout)
+        self.assertIn("[--]", ps_lines[0])
+        self.assertIn("install procps (Debian/Ubuntu: sudo apt-get install -y procps)", ps_lines[0])
+
+        report = self.doctor("--report", PATH=pathbin)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("install procps", report.stdout)
+
+        j = self.doctor("--json", PATH=pathbin)
+        self.assertEqual(j.returncode, 0, j.stderr)
+        self.assertIn("ps", json.loads(j.stdout)["core"])
+        self.assertFalse(json.loads(j.stdout)["core"]["ps"])
 
     def test_unknown_argument_is_usage_error(self):
         r = self.doctor("--nope")
