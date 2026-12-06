@@ -60,7 +60,7 @@ install_hints() {
   printf '%s\n' \
     'Install hints:' \
     '  macOS (Homebrew):     brew install git python' \
-    '  Debian/Ubuntu (apt):  sudo apt-get update && sudo apt-get install -y git python3' \
+    '  Debian/Ubuntu (apt):  sudo apt-get update && sudo apt-get install -y git python3 procps' \
     '  (bash ships with macOS and Debian/Ubuntu; no sudo is needed for this installer.)' >&2
 }
 

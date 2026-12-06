@@ -67,4 +67,6 @@ Run `ork-setup instrument add` for an OpenAI-compatible or Anthropic-compatible 
 
 Orkestra is an early release for macOS and Linux. Windows via WSL is untested. Instrument availability depends on your installed CLIs, accounts, and endpoints. Use `ork-doctor --report` to diagnose setup and routing problems. [Troubleshooting](docs/troubleshooting.md)
 
+Platform limits, required tools, and upgrade notes are listed under [Known limitations](docs/troubleshooting.md#known-limitations).
+
 [Read in Turkish](README.tr.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
