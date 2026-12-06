@@ -46,6 +46,19 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(re.findall(r"^(\d+)\. ", hard_rules, re.MULTILINE),
                                  [str(number) for number in range(1, 11)])
 
+    def test_provider_and_model_names_only_in_example_note(self):
+        banned = re.compile(
+            r"(?i)\b(deepseek|deploy|openrouter|agy|gpt-6|astra|deepseek-v4|gemini-pro)\b"
+        )
+        for host in ("claude-code", "codex", "gemini"):
+            with self.subTest(host=host):
+                content = self.run_protocol("render", "--host", host).stdout.decode("utf-8")
+                note = re.search(r"^#+\s*Example setups\b", content, re.MULTILINE)
+                self.assertIsNotNone(note, "missing 'Example setups' note")
+                self.assertNotRegex(content[: note.start()], banned)
+                for instruction in ("ork-ds run", "ork-ui run", "ork-or gen", "ork-codex run"):
+                    self.assertNotIn(instruction, content)
+
     def test_unknown_host_exits_one(self):
         result = self.run_protocol("render", "--host", "unknown", check=False)
         self.assertEqual(result.returncode, 1)

@@ -17,6 +17,15 @@ ork_cfg() {
   printf '%s' "$v"
 }
 
+# ork_cfg_third_party <path-inside-repo-or-worktree> : the effective provider-neutral third-party switch.
+# `third_party: on|off` wins; `deepseek: on|off` is the legacy alias ("" when neither is set).
+ork_cfg_third_party() {
+  local v
+  v="$(ork_cfg "$1" third_party)"
+  [ -n "$v" ] || v="$(ork_cfg "$1" deepseek)"
+  printf '%s' "$v"
+}
+
 # ork_secret <ENV_VAR> <service> : print a secret. Env var wins, else bin/_ork_secrets.py (macOS Keychain, then
 # secret-tool, then the 0600 $ORK_CONF/secrets file; account "orkestra"). Prints nothing if missing. A refused
 # (unsafe-mode) secrets file warns on stderr. The value only ever travels on stdout of this function.
@@ -241,7 +250,7 @@ ork_task_result() {
 # ork_digest <out.md> <accept.log> : a <=12-line digest of a task that did not pass, written by a cheap text model
 # (ork-or --task digest: Deploy GLM, then OpenRouter free), so the conductor never reads raw agent logs.
 # Input = tail of <out%.md>.log (long JSON lines cut to 400 chars) + the agent's final message + acceptance output.
-# ork-or refuses secret-looking input and honors cheap_text/deepseek: off; then the digest is the plain tail.
+# ork-or refuses secret-looking input and honors cheap_text/third_party: off (legacy deepseek: off); then the digest is the plain tail.
 # Prints the digest path. ORK_DIGEST=0 turns it off.
 ork_digest() {
   local out="$1" alog="$2" log="${1%.md}.log" dg="${1%.md}.digest.md" tmp
@@ -374,8 +383,8 @@ ork_dispatch_gate() {
 
 # ork_third_party_gate <instrument> <third_party true|false> <wt> <run-dir> : policy third_party_code (strictest of the
 # policy file, the repo config and the env). off = REROUTE policy (exit 7); ask = needs a recorded `override third_party`
-# approval (exit 9) unless the repo's .orkestra/config.md says `deepseek: on`; on = allowed. First-party instruments
-# (third_party not true) pass. Shared by ork-run (every kind) and ork-ds.
+# approval (exit 9) unless the repo's .orkestra/config.md says `third_party: on` (legacy `deepseek: on`); on = allowed.
+# First-party instruments (third_party not true) pass. Shared by ork-run (every kind) and ork-ds.
 ork_third_party_gate() {
   local inst="$1" tp="$2" wt="$3" rd="$4" pol
   [ "$tp" = true ] || return 0
@@ -386,7 +395,7 @@ ork_third_party_gate() {
       echo "REROUTE policy: third_party_code = off: '$inst' is a third-party instrument and policy forbids sending code to it (exit 7); route to a first-party instrument" >&2
       exit 7;;
     ask)
-      [ "$(ork_cfg "$wt" deepseek)" = on ] && return 0
+      [ "$(ork_cfg_third_party "$wt")" = on ] && return 0
       ork_need_approval "$rd" override third_party;;
     *) echo "ork: unknown third_party_code policy '$pol'" >&2; exit 1;;
   esac
@@ -453,38 +462,84 @@ ork_writer_slot_inherited() {
   return 1
 }
 
-# ork_writer_lock <writers-dir> : claim $ORK_CONF/writers/.lock (mkdir is atomic, so exactly one acquire at a
-# time counts the slots and writes its marker). A lock older than 60 s was left by a killed acquire: it is
-# renamed away (only one breaker wins the rename) and removed. Gives up (return 1) after 60 s of waiting.
-# Always pair with ork_writer_unlock on every path.
+# ork_writer_lock <writers-dir> : hold an exclusive advisory lock on <writers-dir> for the duration of this
+# process (fcntl.flock via bin/_ork_lock.py, held until ork_writer_unlock or process exit). flock is released
+# by the kernel when the holder exits, so a killed writer never leaves a stale lock and no stale-breaking can
+# move a live owner's lock. A leftover <dir>/.lock DIRECTORY from the old mkdir-based lock is honored only as
+# a transition shim: a fresh one is waited on, a stale one (dead owner or >= 60 s) is removed. Gives up
+# (return 1) after 60 s of waiting. Always pair with ork_writer_unlock on every path.
 ork_writer_lock() {
-  local lock="$1/.lock" deadline=$(( $(date +%s) + 60 )) mtime stale
+  local dir="$1" lock="$1/.lock" owner now mtime age stale deadline helper ready rel pid
+  mkdir -p "$dir" 2>/dev/null || { echo "ork: cannot create the writer lock dir $dir (check ORK_CONF permissions)" >&2; return 1; }
+  helper="${ORK_BIN_DIR:-$(dirname "${BASH_SOURCE[0]}")}/_ork_lock.py"
+  deadline=$(( $(date +%s) + 60 ))
   while :; do
-    if mkdir "$lock" 2>/dev/null; then
-      return 0
+    if [ -d "$lock" ]; then
+      # legacy mkdir lock: keep the old wait/break rules only until every writer is on the new code
+      owner="$(cat "$lock/pid" 2>/dev/null || echo '')"
+      case "$owner" in ''|*[!0-9]*|0|1) owner="";; esac
+      now="$(date +%s)"
+      mtime="$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)"
+      age=0
+      [ "$mtime" -gt 0 ] 2>/dev/null && age=$(( now - mtime ))
+      stale=0
+      if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then stale=1; fi
+      if [ "$stale" -eq 0 ] && [ "$age" -ge 60 ] 2>/dev/null; then stale=1; fi
+      if [ "$stale" -eq 1 ]; then
+        rm -rf "$lock" 2>/dev/null || true
+      else
+        if [ "$now" -ge "$deadline" ]; then
+          echo "ork: writer lock $lock is still held after 60s; rerun the dispatch" >&2
+          return 1
+        fi
+        sleep 0.1
+        continue
+      fi
     fi
-    if [ ! -d "$lock" ]; then
-      echo "ork: cannot create the writer lock $lock (check ORK_CONF permissions)" >&2
-      return 1
-    fi
-    mtime="$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)"
-    if [ "$mtime" -gt 0 ] 2>/dev/null && [ $(( $(date +%s) - mtime )) -ge 60 ]; then
-      stale="$1/.lock.stale.$$"
-      # rename is atomic: two breakers cannot both "own" the stale lock; the loser just retries the mkdir
-      if mv "$lock" "$stale" 2>/dev/null; then rm -rf "$stale" 2>/dev/null || true; fi
-      continue
-    fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "ork: writer lock $lock is still held after 60s; rerun the dispatch" >&2
-      return 1
-    fi
-    sleep 0.1
+    ready="$ORK_CONF/writers-lock.ready.$$"; rel="$ORK_CONF/writers-lock.release.$$"
+    rm -f "$ready" "$rel" 2>/dev/null || true
+    python3 "$helper" "$dir" "$ready" "$rel" "$$" "60" &
+    pid=$!
+    while :; do
+      if [ -e "$ready" ]; then
+        ORK_WRITER_LOCK_PID="$pid"; ORK_WRITER_LOCK_READY="$ready"; ORK_WRITER_LOCK_REL="$rel"
+        return 0
+      fi
+      if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        rm -f "$ready" "$rel" 2>/dev/null || true
+        echo "ork: cannot acquire the writer lock $dir (check ORK_CONF permissions)" >&2
+        return 1
+      fi
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        rm -f "$ready" "$rel" 2>/dev/null || true
+        echo "ork: writer lock $dir is still held after 60s; rerun the dispatch" >&2
+        return 1
+      fi
+      sleep 0.1
+    done
   done
 }
 
-# ork_writer_unlock <writers-dir> : drop the writer lock (rmdir only removes the empty lock dir we created).
+# ork_writer_unlock <writers-dir> : release the writer lock held by this process (see ork_writer_lock).
+# The helper sees the release marker and exits, which drops the flock; a release never removes a lock
+# another acquire just claimed. If the marker cannot be written (a full/read-only config filesystem),
+# terminate the helper directly and reap it: the flock is released when it exits, so the dispatch can
+# never hang here while still holding the lock.
 ork_writer_unlock() {
-  rmdir "$1/.lock" 2>/dev/null || true
+  local pid="${ORK_WRITER_LOCK_PID:-}" rel="${ORK_WRITER_LOCK_REL:-}" ready="${ORK_WRITER_LOCK_READY:-}"
+  if [ -n "$pid" ]; then
+    # braces so 2>/dev/null also covers the redirection's own open failure
+    if ! { : > "$rel"; } 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+    rm -f "$ready" "$rel" 2>/dev/null || true
+  fi
+  ORK_WRITER_LOCK_PID=""; ORK_WRITER_LOCK_REL=""; ORK_WRITER_LOCK_READY=""
+  return 0
 }
 
 # ork_writer_slots_live <writers-dir> <limit> : set ORK_LIVE_WRITERS (live markers, capped at <limit>) and

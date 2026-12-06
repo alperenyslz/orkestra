@@ -69,6 +69,17 @@ def free_port():
     return port
 
 
+def private_bin(root, name="bin"):
+    """A writable copy of the kit's bin/ so a test can replace bin/ork-or.
+
+    ork-run only treats a builtin as ork-or when `[ "$cmd" -ef "$BIN/ork-or" ]`, so a fake ork-or
+    has to live at the same bin/ directory as the ork-run that dispatches it.
+    """
+    dst = os.path.join(root, name)
+    shutil.copytree(BIN, dst)
+    return dst
+
+
 POLICY_TOML = """autonomy = "auto-local"
 third_party_code = "on"
 max_parallel_writers = 8
@@ -449,22 +460,23 @@ class ReviewTest(Base):
 
 class BuiltinDispatchTest(Base):
     def test_ork_or_gets_gen_interface(self):
-        d = os.path.join(self.tmp, "x")
-        os.makedirs(d)
-        fake = os.path.join(d, "ork-or")
+        kbin = private_bin(self.tmp)
+        fake = os.path.join(kbin, "ork-or")
+        os.unlink(fake)
         with open(fake, "w") as fh:
             fh.write("#!/usr/bin/env bash\necho \"args=$*\" > \"$FAKE_LOG\"\n")
         os.chmod(fake, 0o755)
         self.write_reg('[instrument.ork-or]\nkind = "builtin"\ncommand = "%s"\nroles = ["text"]\n' % fake)
         root, brief = self.repo()
         out = os.path.join(root, ".orkestra", "runs", "r1", "t.out.md")
-        p = self.sh(["bash", RUN, "ork-or", "run", root, brief, out], ORK_RUN_MODEL="m1")
+        p = self.sh(["bash", os.path.join(kbin, "ork-run"), "ork-or", "run", root, brief, out],
+                    ORK_RUN_MODEL="m1")
         self.assertEqual(p.returncode, 0, p.stderr)
         args = self.log_text()
         self.assertIn("gen --task generic --in %s --out %s" % (brief, out), args)
         self.assertIn("--model m1", args)
         self.assertNotIn("args=run", args)
-        p = self.sh(["bash", RUN, "ork-or", "review", root, "main", out])
+        p = self.sh(["bash", os.path.join(kbin, "ork-run"), "ork-or", "review", root, "main", out])
         self.assertEqual(p.returncode, 4)
 
     def test_shipped_ork_or_accepts_the_generated_args(self):

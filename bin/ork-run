@@ -137,6 +137,24 @@ task="$(basename "${out%.out.md}")"; task="${task%.md}"
 
 dispatch_gate() {
   [ "$mode" = run ] || return 0
+  # Only the kit's own builtin ork-or adapter ($BIN/ork-or) is known to be read-only (it writes just
+  # its out.md, never the worktree), so recon summaries and cheap text may run before the plan is
+  # approved (CONDUCTOR.md step 2). Every other instrument -- a custom cli, an api runner, or another
+  # builtin (including a registry entry whose `command` is some other script named ork-or) -- can write
+  # to the worktree and needs the approval the autonomy policy asks for.
+  if [ "$kind" = builtin ]; then
+    local script spath
+    script="$(field command)"
+    case "$script" in
+      */*) spath="$script";;
+      "") spath="";;
+      *) spath="$BIN/$script";;
+    esac
+    # Resolve the path like the builtin dispatch below: a custom `command = "/tmp/x/ork-or"` is NOT ork-or.
+    if [ -n "$script" ] && [ "$spath" -ef "$BIN/ork-or" ]; then
+      return 0
+    fi
+  fi
   local autonomy
   autonomy="$(ork_policy autonomy "$wt")"
   ORK_AUTONOMY="$autonomy" ork_dispatch_gate "$rd" "$task"
@@ -217,22 +235,24 @@ if [ "$kind" = builtin ]; then
     IFS="$oifs"; set +f
   fi
   spath="$script"; case "$script" in */*) ;; *) spath="$BIN/$script";; esac
-  case "$(basename "$script")" in
-    ork-or)
-      # ork-or has its own interface (gen --in/--out), no worktree and no review mode
-      [ "$mode" = run ] || { echo "ork-run: instrument '$name' (ork-or) has no review mode" >&2; exit 4; }
-      # repo policy comes from the supplied worktree (ork-or only sees <repo>/.orkestra/runs/ paths): cheap_text: off
-      # refuses (ORK_OR_FORCE=1 overrides, user's OK only); deepseek: off keeps the brief away from Deploy (OpenRouter only)
-      if [ "$(ork_cfg "$wt" cheap_text)" = off ] && [ "${ORK_OR_FORCE:-0}" != 1 ]; then
-        echo "REROUTE policy: '$name' (ork-or) refused: this repo's .orkestra/config.md says 'cheap_text: off'" >&2
-        exit 7
-      fi
-      orargs=(gen --task generic --in "$target" --out "$out" --run "$(ork_run_from_path "$out")")
-      [ "$(ork_cfg "$wt" deepseek)" != off ] || orargs+=(--provider openrouter)
-      [ -z "${ORK_RUN_MODEL:-}" ] || orargs+=(--model "$ORK_RUN_MODEL")
-      set -- "${orargs[@]}";;
-    *) set -- "$mode" "$wt" "$target" "$out";;
-  esac
+  # -ef: only the kit's own ork-or gets its gen interface, a same-named script elsewhere is a plain builtin
+  if [ "$spath" -ef "$BIN/ork-or" ]; then
+    # ork-or has its own interface (gen --in/--out), no worktree and no review mode
+    [ "$mode" = run ] || { echo "ork-run: instrument '$name' (ork-or) has no review mode" >&2; exit 4; }
+    # repo policy comes from the supplied worktree (ork-or only sees <repo>/.orkestra/runs/ paths): cheap_text: off
+    # refuses (ORK_OR_FORCE=1 overrides, user's OK only); third_party: off (legacy deepseek: off) keeps the brief
+    # away from Deploy (OpenRouter only)
+    if [ "$(ork_cfg "$wt" cheap_text)" = off ] && [ "${ORK_OR_FORCE:-0}" != 1 ]; then
+      echo "REROUTE policy: '$name' (ork-or) refused: this repo's .orkestra/config.md says 'cheap_text: off'" >&2
+      exit 7
+    fi
+    orargs=(gen --task generic --in "$target" --out "$out" --run "$(ork_run_from_path "$out")")
+    [ "$(ork_cfg_third_party "$wt")" != off ] || orargs+=(--provider openrouter)
+    [ -z "${ORK_RUN_MODEL:-}" ] || orargs+=(--model "$ORK_RUN_MODEL")
+    set -- "${orargs[@]}"
+  else
+    set -- "$mode" "$wt" "$target" "$out"
+  fi
   echo "ork-run: $name (builtin: $script) $mode" >&2
   # These two wrappers already own the gates and the writer slot for their dispatch.
   if [ "$spath" -ef "$BIN/ork-codex" ] || [ "$spath" -ef "$BIN/ork-ui" ]; then
@@ -306,9 +326,10 @@ case "$kind" in
 esac
 
 [ "$kind" = cli ] || die "instrument '$name' has kind '$kind'; ork-run cannot run it"
-# a third-party CLI never sees a repository that says "deepseek: off" (ORK_DS_FORCE=1 overrides, user's OK only)
-if [ "$(field third_party)" = true ] && [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
-  echo "REROUTE policy: '$name' is third_party and this repo's .orkestra/config.md says 'deepseek: off'; route to a non-third-party instrument" >&2
+# a third-party CLI never sees a repository that says "third_party: off" (legacy "deepseek: off";
+# ORK_DS_FORCE=1 overrides, user's OK only)
+if [ "$(field third_party)" = true ] && [ "$(ork_cfg_third_party "$wt")" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+  echo "REROUTE policy: '$name' is third_party and this repo's .orkestra/config.md says 'third_party: off' (legacy 'deepseek: off'); route to a non-third-party instrument" >&2
   exit 7
 fi
 echo "ork-run: $name (cli) $mode" >&2

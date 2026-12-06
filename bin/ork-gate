@@ -80,14 +80,17 @@ def review_entry(inst, wt, base, rd, rng, strength, high_tier=False):
     return fam, cmd, label
 
 
-def review_candidates(reg, strength, wt, base, rd, rng, high_tier=False):
-    """Ordered (family, cmd, why) review candidates from the registry, never empty."""
-    insts = R.instruments(reg, role="review", strength=strength)
+def review_candidates(reg, strength, wt, base, rd, rng, high_tier=False, tp_off=False):
+    """Ordered (family, cmd, why) review candidates from the registry, never empty.
+    tp_off: the repo excludes third-party instruments, so they are never review candidates."""
+    def allowed(insts):
+        return [i for i in insts if not i.get("third_party")] if tp_off else insts
+    insts = allowed(R.instruments(reg, role="review", strength=strength))
     if not insts:
         other = "review-small" if strength == "review-large" else "review-large"
-        insts = R.instruments(reg, role="review", strength=other)
+        insts = allowed(R.instruments(reg, role="review", strength=other))
     if not insts:
-        insts = R.instruments(reg, role="review")
+        insts = allowed(R.instruments(reg, role="review"))
     cands = [review_entry(i, wt, base, rd, rng, strength, high_tier=high_tier) for i in insts]
     if not cands:
         cands = [("anthropic", f"Agent ork-builder in review mode: worktree {wt}, diff {rng}, out {rd}/review<N>.md; "
@@ -123,6 +126,7 @@ def main():
         since = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(os.path.getmtime(lr)))
     built = builders(reg, rd, extra, since)
     out["built_by"] = sorted(x for x in built if x)
+    tp_off = P.third_party(wt) == "off"
 
     def choose(cands, prefix=""):
         fam, cmd, why, same = pick(cands, built)
@@ -133,7 +137,7 @@ def main():
         out.update(decision="none", reason="HEAD already reviewed", next="")
     elif risky:
         strength = "review-large" if n >= P.SMALL_DIFF else "review-small"
-        cands = review_candidates(reg, strength, wt, base, rd, r["range"], high_tier=True)
+        cands = review_candidates(reg, strength, wt, base, rd, r["range"], high_tier=True, tp_off=tp_off)
         nxt, who = choose(cands, "ORK_REVIEW_FOCUS=security ")
         out.update(decision="review-risky", next=nxt, reason=f"risky files touched; {who}, security focus")
     elif n <= P.GATE_LINES:
@@ -152,11 +156,11 @@ def main():
             out.update(decision="verify-first", next=f"ork-verify check {wt}  # then ork-gate again",
                        reason=f"{n} lines, no risky file; needs a passing ork-verify at this HEAD to skip review")
     elif n < P.SMALL_DIFF:
-        cands = review_candidates(reg, "review-small", wt, base, rd, r["range"], high_tier=False)
+        cands = review_candidates(reg, "review-small", wt, base, rd, r["range"], high_tier=False, tp_off=tp_off)
         nxt, who = choose(cands)
         out.update(decision="review", next=nxt, reason=f"{n} lines < {P.SMALL_DIFF}; {who} (not a builder family)")
     else:
-        cands = review_candidates(reg, "review-large", wt, base, rd, r["range"], high_tier=True)
+        cands = review_candidates(reg, "review-large", wt, base, rd, r["range"], high_tier=True, tp_off=tp_off)
         nxt, who = choose(cands)
         out.update(decision="review", next=nxt, reason=f"{n} lines >= {P.SMALL_DIFF}; {who} (not a builder family)")
     print("ORK_GATE " + json.dumps(out, ensure_ascii=False))

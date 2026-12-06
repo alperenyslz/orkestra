@@ -340,6 +340,45 @@ class OrkRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("nope", p.stderr)
 
+    def test_text_only_ork_or_skips_plan_approval(self):
+        # Recon summaries (step 2) run before the plan is approved: a text-only instrument writes only
+        # its out.md and never the worktree, so ork-run must not ask for a plan approval.
+        with open(self.policy, "w", encoding="utf-8") as fh:
+            fh.write('autonomy = "plan-approve"\nthird_party_code = "on"\n')
+        # ork-run exempts only the kit's own ork-or ($BIN/ork-or), so fake it inside a copied bin/
+        kbin = os.path.join(self.tmp, "kit", "bin")
+        shutil.copytree(BIN, kbin)
+        fake = os.path.join(kbin, "ork-or")
+        os.unlink(fake)
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(fake, 0o755)
+        self.write_registry(toml_instrument("ork-or", """
+            kind    = "builtin"
+            command = "%s"
+            roles   = ["text"]
+        """ % fake))
+        rd = self.run_dir()
+        brief = self.write_brief(rd)
+        p = subprocess.run(["bash", os.path.join(kbin, "ork-run"), "ork-or", "run", self.wt,
+                            brief, os.path.join(rd, "t1.out.md")],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_code_role_still_needs_plan_approval(self):
+        with open(self.policy, "w", encoding="utf-8") as fh:
+            fh.write('autonomy = "plan-approve"\n')
+        self.write_registry(toml_instrument("coder", """
+            kind  = "cli"
+            roles = ["code"]
+            run   = "true"
+        """))
+        rd = self.run_dir()
+        brief = self.write_brief(rd)
+        p = self.ork_run("coder", "run", self.wt, brief, os.path.join(rd, "t2.out.md"))
+        self.assertEqual(p.returncode, 9, p.stderr)
+        self.assertIn("NEEDS APPROVAL", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,10 @@ class RegistryError(Exception):
     """The registry file is missing, unreadable or invalid (load() raised)."""
 
 
+class AmbiguousLookup(KeyError):
+    """A name/label/tool lookup matched more than one instrument; the caller must use a canonical name."""
+
+
 def _toml():
     """tomllib when available, else the vendored tomli (imported from bin/_vendor)."""
     try:
@@ -395,8 +399,38 @@ def instruments(reg, role=None, strength=None, enabled_only=True):
 
 
 def get(reg, name):
-    """The normalized instrument named `name`; KeyError when it does not exist."""
-    return reg["instruments"][name]
+    """The normalized instrument named `name`; KeyError when it does not exist.
+
+    Also resolves a display label (case-insensitive) or a tool id to the registry name, so the
+    `owner` value ork-route prints (e.g. ``DeepSeek``) works directly with ``ork-registry get``
+    and ``ork-run``. A label (or case-insensitive name, or tool id) shared by more than one
+    instrument is rejected with AmbiguousLookup: silently returning the first would let a plan row
+    dispatch the wrong instrument. A case-insensitive name is only accepted when no label collides
+    with it either, so the name and label matches are checked together.
+    """
+    instruments = reg.get("instruments", {})
+    if name in instruments:
+        return instruments[name]
+    low = name.lower()
+    # One pass over names AND labels: a case-insensitive name match is only safe when no label (of any
+    # instrument, including this one) collides with it, so both kinds of match must be counted together.
+    by_name_or_label = {}
+    for inst in instruments.values():
+        if inst["name"].lower() == low or inst.get("label", "").lower() == low:
+            by_name_or_label.setdefault(inst["name"], inst)
+    if len(by_name_or_label) == 1:
+        return next(iter(by_name_or_label.values()))
+    if len(by_name_or_label) > 1:
+        raise AmbiguousLookup("%r matches %d instruments by name or label (%s); use the canonical name"
+                              % (name, len(by_name_or_label), ", ".join(sorted(by_name_or_label))))
+    by_tool = [inst for inst in instruments.values()
+               if any(tool.lower() == low for tool in inst.get("tools", ()))]
+    if len(by_tool) == 1:
+        return by_tool[0]
+    if len(by_tool) > 1:
+        raise AmbiguousLookup("tool %r matches %d instruments (%s); use the canonical name"
+                              % (name, len(by_tool), ", ".join(sorted(i["name"] for i in by_tool))))
+    raise KeyError(name)
 
 
 def by_tool(reg, tool_id):

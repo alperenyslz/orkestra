@@ -199,8 +199,11 @@ case "$cmd" in
       wtabs="$(cd "$wt" && pwd)"; task="$(basename "$wtabs")"; run="$(basename "$(dirname "$wtabs")")"
       rdir="$(dirname "$(dirname "$(dirname "$wtabs")")")/runs/$run"
       [ -d "$rdir" ] || rdir="$(mktemp -d)"
+      # pass the repo explicitly: when the run dir is missing the diff lands in a mktemp path outside
+      # .orkestra/runs/, so ork-or's path-based policy lookup would miss `third_party: off` (legacy `deepseek: off`).
+      root_dir="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && root_dir="$(dirname "$root_dir")" || root_dir=""
       { git -C "$wt" diff --cached --stat | tail -40; echo; git -C "$wt" diff --cached | head -400 | cut -c1-300; } > "$rdir/commit-$task.in"
-      if python3 "$ORK_SELF_DIR/ork-or" gen --task commit-msg --in "$rdir/commit-$task.in" --out "$rdir/commit-$task.msg" \
+      if python3 "$ORK_SELF_DIR/ork-or" gen --task commit-msg --repo "$root_dir" --in "$rdir/commit-$task.in" --out "$rdir/commit-$task.msg" \
            --max-tokens 2000 >/dev/null 2>&1 && [ -s "$rdir/commit-$task.msg" ]; then
         msg="$(sed -e '/^```/d' "$rdir/commit-$task.msg")"
       else

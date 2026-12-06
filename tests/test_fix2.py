@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from test_fix1 import (Base, BIN, DS, EXAMPLE, FAKE_CLAUDE, FAKE_LITELLM, KEY, RUN, USAGE, free_port,  # noqa: E402
-                       _ork_registry)
+                       private_bin, _ork_registry)
 
 # reports big token counts (4.0 USD at input 2 / output 4 per M) and can be held until HOLD file disappears
 FAKE_CLAUDE_BIG = """#!/usr/bin/env bash
@@ -27,9 +27,10 @@ def now():
 class OrkOrPolicyTest(Base):
     def setUp(self):
         super().setUp()
-        d = os.path.join(self.tmp, "x")
-        os.makedirs(d)
-        fake = os.path.join(d, "ork-or")
+        # ork-run identifies ork-or by resolved path ($BIN/ork-or), so the fake replaces a copied bin/ork-or
+        self.kbin = private_bin(self.tmp)
+        fake = os.path.join(self.kbin, "ork-or")
+        os.unlink(fake)
         with open(fake, "w") as fh:
             fh.write("#!/usr/bin/env bash\necho \"args=$*\" > \"$FAKE_LOG\"\n")
         os.chmod(fake, 0o755)
@@ -41,12 +42,12 @@ class OrkOrPolicyTest(Base):
         with open(os.path.join(root, ".orkestra", "config.md"), "w") as fh:
             fh.write(cfg)
         out = os.path.join(root, ".orkestra", "runs", "r1", "t.out.md")
-        return self.sh(["bash", RUN, "ork-or", "run", root, brief, out], **env)
+        return self.sh(["bash", os.path.join(self.kbin, "ork-run"), "ork-or", "run", root, brief, out], **env)
 
     def test_cheap_text_off_refuses_before_dispatch(self):
         p = self.run_or("cheap_text: off\n")
         self.assertEqual(p.returncode, 7, p.stderr)
-        self.assertTrue(p.stderr.startswith("REROUTE policy:"), p.stderr)
+        self.assertIn("REROUTE policy:", p.stderr)
         self.assertEqual(self.log_text(), "")
         p = self.run_or("cheap_text: off\n", ORK_OR_FORCE="1")
         self.assertEqual(p.returncode, 0, p.stderr)

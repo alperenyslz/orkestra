@@ -16,17 +16,19 @@
 #   0600 $ORK_CONF/secrets file, services orkestra-deepseek / orkestra-deploy.
 # Policy (ork-policy): budgets paid_usd_per_run / paid_usd_per_day (ORK_DS_BUDGET_RUN/_DAY may only lower them),
 #   third_party_code (off: REROUTE policy exit 7; ask: `override third_party` approval exit 9 unless the repo config
-#   says `deepseek: on`; on: allowed), autonomy (run: exit 9 without the approvals), max_parallel_writers, expensive quota.
+#   says `third_party: on` / legacy `deepseek: on`; on: allowed), autonomy (run: exit 9 without the approvals),
+#   max_parallel_writers, expensive quota.
 # Env: ORK_DS_MODEL (default deepseek-flash; deepseek-v4-pro for harder work), ORK_DS_TIMEOUT (s, default 1800),
 #      ORK_DEPLOY_BASE (default https://api-cdn.deploy.com/api/v1), ORK_DEPLOY_PROXY_PORT (default 4011)
 # Registry providers: ORK_DS_INSTRUMENT (default "deepseek") names an instrument in the registry (ork-registry).
 #   builtin deepseek = everything above, unchanged. kind anthropic-api | claude-code-proxy = headless Claude Code
 #   against base_url (ANTHROPIC_AUTH_TOKEN from the instrument's secret). kind openai-api = per-instrument LiteLLM
 #   proxy under $ORK_CONF/proxy/<name>/ (key only via env, config says os.environ/<VAR>), model alias ork-<name>.
-#   Missing secret: exit 4. third_party instrument + repo "deepseek: off": exit 7. Same sandbox and deny list.
+#   Missing secret: exit 4. third_party instrument + repo "third_party: off" (legacy "deepseek: off"): exit 7.
+#   Same sandbox and deny list.
 #   ork-ds providers [--instrument X]             dry run: provider<TAB>kind<TAB>base_url<TAB>model<TAB>key:present|missing
 # Exit 8: brief has no runnable "## Acceptance check" command (ORK_ACCEPT=0 = knowingly unchecked).
-# Exit 6: repo config says "deepseek: off" (refused; ORK_DS_FORCE=1 overrides, only with the user's OK).
+# Exit 6: repo config says "third_party: off" (legacy "deepseek: off"; refused; ORK_DS_FORCE=1 overrides, only with the user's OK).
 # Cost guards (run):
 #   deepseek-v4-pro needs ORK_DS_JUSTIFY="<reason>" (exit 2 without; logged to <run-dir>/ds_justify.log).
 #   Budget: paid spend (ork-usage --spent, upper bound) of this run >= ORK_DS_BUDGET_RUN (default 1.50 USD) or of the
@@ -100,7 +102,7 @@ gen_key_state() { [ -n "$(ork_secret "$G_VAR" "$G_SVC")" ] && echo present || ec
 
 # ds_third_party_gate <third_party true|false> <wt> <run-dir> : policy third_party_code (strictest of the policy file,
 # the repo config and the env). off = REROUTE policy (exit 7); ask = needs a recorded `override third_party` approval
-# (exit 9) unless the repo's .orkestra/config.md says `deepseek: on`; on = allowed. Code only leaves for first-party
+# (exit 9) unless the repo's .orkestra/config.md says `third_party: on` (legacy `deepseek: on`); on = allowed. Code only leaves for first-party
 # instruments (third_party false) without asking.
 ds_third_party_gate() {
   ork_third_party_gate "$DS_INST" "$1" "$2" "$3"
@@ -118,8 +120,8 @@ ds_builtin_tp() {
 gen_gate() {
   local role="$1" wt="$2"
   case "$G_ROLES" in *",$role,"*) ;; *) echo "ds: instrument '$DS_INST' does not have role '$role'" >&2; exit 1;; esac
-  if [ "$G_TP" = true ] && [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
-    echo "REROUTE policy: '$DS_INST' is third_party and this repo's .orkestra/config.md says 'deepseek: off' (exit 7); route to a non-third-party instrument" >&2
+  if [ "$G_TP" = true ] && [ "$(ork_cfg_third_party "$wt")" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "REROUTE policy: '$DS_INST' is third_party and this repo's .orkestra/config.md says 'third_party: off' (legacy 'deepseek: off') (exit 7); route to a non-third-party instrument" >&2
     exit 7
   fi
   ds_third_party_gate "$G_TP" "$wt" "$3"
@@ -472,8 +474,8 @@ cmd_run() {
   local rd now_ts model="${ORK_DS_MODEL:-deepseek-flash}"
   rd="$(ork_run_dir "$out")"; mkdir -p "$rd"; now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ "$DS_GENERIC" = 1 ]; then gen_load; gen_gate code "$wt" "$rd"
-  elif [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
-    echo "ds: refused: this repo's .orkestra/config.md says 'deepseek: off' (route to Codex/agy/ork-builder)" | tee "$out" >&2
+  elif [ "$(ork_cfg_third_party "$wt")" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "ds: refused: this repo's .orkestra/config.md says 'third_party: off' (legacy 'deepseek: off') (route to Codex/agy/ork-builder)" | tee "$out" >&2
     exit 6
   else ds_third_party_gate "$(ds_builtin_tp)" "$wt" "$rd"
   fi
@@ -547,8 +549,8 @@ cmd_review() {
   local log="${out%.md}.log" run rd now_ts; run="$(ork_run_from_path "$out")"; rd="$(ork_run_dir "$out")"; mkdir -p "$rd"
   now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ "$DS_GENERIC" = 1 ]; then gen_load; gen_gate review "$wt" "$rd"
-  elif [ "$(ork_cfg "$wt" deepseek)" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
-    echo "ds review: refused: 'deepseek: off' in config (use ork-ui review or ork-builder review mode)" >&2; exit 6
+  elif [ "$(ork_cfg_third_party "$wt")" = off ] && [ "${ORK_DS_FORCE:-0}" != 1 ]; then
+    echo "ds review: refused: 'third_party: off' (legacy 'deepseek: off') in config (use ork-ui review or ork-builder review mode)" >&2; exit 6
   else ds_third_party_gate "$(ds_builtin_tp)" "$wt" "$rd"
   fi
   ork_review_range "$wt" "$base" "$rd" "$full"
