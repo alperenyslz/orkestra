@@ -8,7 +8,7 @@ dev_run: <how to try it locally, e.g. npm run dev -> http://localhost:3000>
 # Run in every new worktree (agents' copies). Empty = nothing. e.g. pnpm install --frozen-lockfile
 worktree_setup:
 # Git-ignored files copied into every worktree, space-separated. Empty = none. e.g. .env.local
-# Agents (Codex, agy, DeepSeek) can read these files and their contents reach those providers.
+# Every enabled instrument can read these files and their contents reach that instrument's provider.
 # Only list what tests/dev really need.
 worktree_copy:
 # Git-ignored dependency dirs linked (not installed) into every worktree, space-separated. e.g. node_modules
@@ -18,18 +18,24 @@ worktree_copy:
 worktree_link:
 
 # Extra risky paths (globs, space-separated) on top of ~/.orkestra/risky.txt words (auth, token, payment, migration...).
-# Risky files: written by ork-builder, every diff touching them is reviewed with security focus (ork-gate never skips).
+# Risky files: written by the instrument with the `risky` strength, every diff touching them is reviewed
+# with security focus (ork-gate never skips).
 risky_paths:
 
 # Merge driver for orkestra's own merges: auto (weave if installed, else git) | weave | git
 merge_driver: auto
 
 ## Routing overrides (optional)
-# ui: agy | antigravity | codex | claude
-# backend: auto | codex | deepseek | agy | claude    (auto = ROUTING.md difficulty split)
-# review: codex | agy | claude   (size rule still applies: Codex only for 150+ changed lines, max 2 per run)
-# deepseek: on | off        (off = keep this repo's code away from DeepSeek/Deploy; e.g. client code, NDA)
-# cheap_text: on | off      (off = no Deploy/OpenRouter for this repo)
+# ork-route reads `ui:` and `backend:`; ork-gate reads neither. A value is an instrument name, label or
+# tool id from the registry (case-insensitive; `claude` = ork-builder, `antigravity` = agy).
+# ui: <instrument>            (empty/unset = the registry default for the ui / ui-small strength)
+# backend: auto | <instrument>   (auto = the ROUTING.md difficulty split by strength; empty = auto;
+#                                 applies to code rows only, not UI or text)
+# review: <ignored>           (ork-route and ork-gate do NOT read `review:`; review picks come from
+#                              ork-gate using the registry `review` role + size thresholds + family rule)
+# deepseek: on | off          (compatibility key kept for old configs: `off` is the generic switch that
+#                              excludes every instrument with third_party = true, e.g. client code, NDA)
+# cheap_text: on | off        (off = no third-party cheap-text instrument for this repo)
 
 ## Conventions
 - <style, folder layout, naming, anything agents must follow>
