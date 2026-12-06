@@ -99,16 +99,42 @@ def unavailable():
 
 
 def label_tools(reg):
-    """Map instrument label -> tuple of tool ids from the registry."""
+    """Map instrument label (and canonical name) -> tuple of tool ids from the registry."""
     out = {}
     for inst in reg.get("instruments", {}).values():
-        lbl = inst["label"]
-        tools = list(out.get(lbl, ()))
-        for t in inst.get("tools", ()):
-            if t not in tools:
-                tools.append(t)
-        out[lbl] = tuple(tools)
+        for key in (inst["label"], inst["name"]):
+            tools = list(out.get(key, ()))
+            for t in inst.get("tools", ()):
+                if t not in tools:
+                    tools.append(t)
+            out[key] = tuple(tools)
     return out
+
+
+def registry_in_use(reg):
+    """True for a user/explicit registry file, False for the shipped example fallback.
+
+    Without a registry file the output must stay byte-identical to the pre-registry goldens
+    (tests/test_route_parity.py), so the canonical name (a dispatchable `owner` and the ORK_ROUTE
+    `instrument` key) is only exported when a registry file is in use.
+    """
+    src = reg.get("source")
+    return bool(src) and os.path.realpath(src) != os.path.realpath(R.EXAMPLE)
+
+
+def owner_of(reg, inst, in_use):
+    """The name `ork-run` should receive: the display label unless it no longer resolves to `inst`.
+
+    A shared label (or a label that collides case-insensitively with another instrument's name)
+    must not be printed as the owner, because ork-run raises AmbiguousLookup for it.
+    """
+    if not in_use:
+        return inst["label"]
+    try:
+        hit = R.get(reg, inst["label"])
+    except (R.AmbiguousLookup, KeyError):
+        return inst["name"]
+    return inst["label"] if hit.get("name") == inst["name"] else inst["name"]
 
 
 def is_unav(owner, model, ua, tools_by_label):
@@ -264,6 +290,7 @@ def route(tid, text, files, ctx):
     rest = [f for f in files if f not in risky]
     if risky:
         rows.append(dict(
+            inst=risky_inst,
             id=f"{tid}-risky" if rest else tid, owner=risky_inst["label"],
             model=inst_model(risky_inst, "risky"), effort=inst_effort(risky_inst),
             tier=inst_tier(risky_inst),
@@ -377,10 +404,15 @@ def main():
     out = []
     for tid, text, files in tasks:
         out += route(tid, text, files, ctx)
+    in_use = registry_in_use(reg)
     for r in out:
+        r["owner"] = owner_of(reg, r["inst"], in_use)
+        r["instrument"] = r["inst"]["name"]
         print(ROW.format(**r))
-    print("ORK_ROUTE " + json.dumps([{k: r[k] for k in ("id", "owner", "model", "effort", "why", "files", "flags")}
-                                     for r in out], ensure_ascii=False))
+    keys = ("id", "owner", "model", "effort", "why", "files", "flags")
+    if in_use:
+        keys += ("instrument",)
+    print("ORK_ROUTE " + json.dumps([{k: r[k] for k in keys} for r in out], ensure_ascii=False))
     return 0
 
 

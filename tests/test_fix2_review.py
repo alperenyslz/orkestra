@@ -177,6 +177,7 @@ class WriterUnlockHangTest(unittest.TestCase):
             out, err = p.communicate(timeout=15)
             self.assertEqual(p.returncode, 0, err)
             self.assertIn("RELEASED", out)
+            self.assertNotIn("Permission denied", err)  # the failed marker write is silenced on purpose
         finally:
             os.chmod(self.conf, 0o755)
             if p.poll() is None:
@@ -277,7 +278,7 @@ class RegistryAmbiguousLabelTest(unittest.TestCase):
         p = subprocess.run([sys.executable, ORK_REGISTRY, "get", "Builder"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("shared by", p.stderr)
+        self.assertIn("matches 2 instruments", p.stderr)
         self.assertIn("primary", p.stderr)
         self.assertIn("secondary", p.stderr)
 

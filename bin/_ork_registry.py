@@ -405,24 +405,24 @@ def get(reg, name):
     `owner` value ork-route prints (e.g. ``DeepSeek``) works directly with ``ork-registry get``
     and ``ork-run``. A label (or case-insensitive name, or tool id) shared by more than one
     instrument is rejected with AmbiguousLookup: silently returning the first would let a plan row
-    dispatch the wrong instrument.
+    dispatch the wrong instrument. A case-insensitive name is only accepted when no label collides
+    with it either, so the name and label matches are checked together.
     """
     instruments = reg.get("instruments", {})
     if name in instruments:
         return instruments[name]
     low = name.lower()
-    by_name = [inst for inst in instruments.values() if inst["name"].lower() == low]
-    if len(by_name) == 1:
-        return by_name[0]
-    if len(by_name) > 1:
-        raise AmbiguousLookup("instrument name %r matches %d instruments (%s); use the canonical name"
-                              % (name, len(by_name), ", ".join(sorted(i["name"] for i in by_name))))
-    by_label = [inst for inst in instruments.values() if inst.get("label", "").lower() == low]
-    if len(by_label) == 1:
-        return by_label[0]
-    if len(by_label) > 1:
-        raise AmbiguousLookup("label %r is shared by %d instruments (%s); use the canonical name"
-                              % (name, len(by_label), ", ".join(sorted(i["name"] for i in by_label))))
+    # One pass over names AND labels: a case-insensitive name match is only safe when no label (of any
+    # instrument, including this one) collides with it, so both kinds of match must be counted together.
+    by_name_or_label = {}
+    for inst in instruments.values():
+        if inst["name"].lower() == low or inst.get("label", "").lower() == low:
+            by_name_or_label.setdefault(inst["name"], inst)
+    if len(by_name_or_label) == 1:
+        return next(iter(by_name_or_label.values()))
+    if len(by_name_or_label) > 1:
+        raise AmbiguousLookup("%r matches %d instruments by name or label (%s); use the canonical name"
+                              % (name, len(by_name_or_label), ", ".join(sorted(by_name_or_label))))
     by_tool = [inst for inst in instruments.values()
                if any(tool.lower() == low for tool in inst.get("tools", ()))]
     if len(by_tool) == 1:

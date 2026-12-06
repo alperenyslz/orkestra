@@ -531,7 +531,8 @@ ork_writer_lock() {
 ork_writer_unlock() {
   local pid="${ORK_WRITER_LOCK_PID:-}" rel="${ORK_WRITER_LOCK_REL:-}" ready="${ORK_WRITER_LOCK_READY:-}"
   if [ -n "$pid" ]; then
-    if ! : > "$rel" 2>/dev/null; then
+    # braces so 2>/dev/null also covers the redirection's own open failure
+    if ! { : > "$rel"; } 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
