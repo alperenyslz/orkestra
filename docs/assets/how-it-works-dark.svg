@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="300" viewBox="0 0 1280 300" role="img" aria-label="How Orkestra works: you, conductor, plan approval, instruments in worktrees, verify, cross-family review, your merge">
+<rect width="1280" height="300" rx="16" fill="#0b1020"/>
+<text x="30" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#9aa7b8">How it works</text>
+<rect x="30.0" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#2a3550" stroke-width="1.2"/>
+<text x="107.7" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">01</text>
+<text x="107.7" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">You</text>
+<text x="107.7" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">describe a task</text>
+<path d="M188.4 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M200.4 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="207.4" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#f5a524" stroke-width="2"/>
+<text x="285.1" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">02</text>
+<text x="285.1" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">Conductor</text>
+<text x="285.1" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">Claude Code, Codex</text>
+<text x="285.1" y="201.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">or Gemini CLI</text>
+<path d="M365.9 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M377.9 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="384.9" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#2a3550" stroke-width="1.2"/>
+<text x="462.6" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">03</text>
+<text x="462.6" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">Plan</text>
+<text x="462.6" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">you approve it</text>
+<path d="M543.3 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M555.3 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="562.3" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#f5a524" stroke-width="2"/>
+<text x="640.0" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">04</text>
+<text x="640.0" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">Instruments</text>
+<text x="640.0" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">your registry,</text>
+<text x="640.0" y="201.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">one worktree each</text>
+<path d="M720.7 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M732.7 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="739.7" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#2a3550" stroke-width="1.2"/>
+<text x="817.4" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">05</text>
+<text x="817.4" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">Verify</text>
+<text x="817.4" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">tests vs baseline</text>
+<path d="M898.1 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M910.1 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="917.1" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#f5a524" stroke-width="2"/>
+<text x="994.9" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">06</text>
+<text x="994.9" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">Review</text>
+<text x="994.9" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">a different</text>
+<text x="994.9" y="201.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">model family</text>
+<path d="M1075.6 160.0 h14.0" stroke="#9aa7b8" stroke-width="1.6"/>
+<path d="M1087.6 156.0 l5 4 l-5 4" fill="none" stroke="#9aa7b8" stroke-width="1.6"/>
+<rect x="1094.6" y="85.0" width="155.4" height="150" rx="12" fill="#121a2c" stroke="#2a3550" stroke-width="1.2"/>
+<text x="1172.3" y="115.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7aa2ff">07</text>
+<text x="1172.3" y="149.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#e6edf3">You merge</text>
+<text x="1172.3" y="181.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#9aa7b8">or ask for changes</text>
+</svg>
